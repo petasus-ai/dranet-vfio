@@ -158,6 +158,8 @@ type NetworkDriver struct {
 	// nriConnected is true while the NRI plugin has a connection to the
 	// container runtime. Only runNRI changes it.
 	nriConnected atomic.Bool
+
+	carryState // this fork's additions (carry.go)
 }
 
 type Option func(*NetworkDriver)
@@ -202,6 +204,8 @@ func New(driverName string, kubeClient kubernetes.Interface, nodeName string, po
 // publication of the resources. It returns an error if the NRI plugin is not
 // connected and the DRA plugin is not registered before startTimeout.
 func (np *NetworkDriver) Start(ctx context.Context) error {
+	np.initCarry()
+
 	// register the NRI plugin
 	nriOpts := []stub.Option{
 		stub.WithPluginName(np.driverName),
@@ -270,6 +274,7 @@ func (np *NetworkDriver) Start(ctx context.Context) error {
 		kubeletplugin.PluginDataDirectoryPath(driverPluginPath),
 		kubeletplugin.HealthService(false),
 	}
+	kubeletOpts = append(kubeletOpts, np.carryKubeletOptions()...)
 	d, err := kubeletplugin.Start(ctx, np, kubeletOpts...)
 	if err != nil {
 		return fmt.Errorf("start kubelet plugin: %w", err)
