@@ -54,6 +54,12 @@ type vfioInventory interface {
 	GetVfioSpec(deviceName string) (vfio.Spec, bool)
 }
 
+// vfioGUIDRecord looks up sriov-daemon's record of an InfiniBand function's
+// own GUIDs.
+type vfioGUIDRecord interface {
+	RecordedIbGUIDs(pci string) (node, port string)
+}
+
 // vfioSpecLister lists the sysfs facts of every published device.
 type vfioSpecLister interface {
 	VfioSpecs() []vfio.Spec
@@ -139,6 +145,7 @@ func (np *NetworkDriver) prepareVfioDevice(claim *resourceapi.ResourceClaim, pod
 	if err := np.vfioConfigurer.Apply(state, params); err != nil {
 		return cdispec.Device{}, kubeletplugin.Device{}, fmt.Errorf("failed to configure VFIO device %s: %w", result.Device, err)
 	}
+	np.publishAppliedGUIDs(attributes, state, params)
 	np.vfioTelemetry.StartClaim(spec, string(claim.UID))
 	klog.V(4).Infof("VFIO claim resources for pod %s : %#v", podUID, deviceCfg)
 	return cdiDevice, kubeletplugin.Device{
@@ -148,6 +155,19 @@ func (np *NetworkDriver) prepareVfioDevice(claim *resourceapi.ResourceClaim, pod
 		CDIDeviceIDs: []string{deviceCfg.CDIDeviceID},
 		Metadata:     &kubeletplugin.DeviceMetadata{Attributes: attributes},
 	}, nil
+}
+
+// publishAppliedGUIDs puts the GUIDs prepare set on an InfiniBand VF into its
+// metadata, and has the inventory republish them, so the published GUID is
+// always the one the subnet manager sees.
+func (np *NetworkDriver) publishAppliedGUIDs(attributes map[string]resourceapi.DeviceAttribute, state *vfio.HostState, params *vfio.ClaimParams) {
+	node, port := vfio.AppliedIbGUIDs(state, params)
+	if port == "" {
+		return
+	}
+	attributes[vfio.AttrDomain+"/nodeGUID"] = resourceapi.DeviceAttribute{StringValue: ptr.To(node)}
+	attributes[vfio.AttrDomain+"/portGUID"] = resourceapi.DeviceAttribute{StringValue: ptr.To(port)}
+	np.netdb.RequestRescan()
 }
 
 // vfioCDIDevice is the CDI device carrying one vfio device's character

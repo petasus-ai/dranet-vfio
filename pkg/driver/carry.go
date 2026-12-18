@@ -108,6 +108,9 @@ func (np *NetworkDriver) initCarry() {
 		np.vfLockDir = "/var/run/dranet-vfio"
 	}
 	np.vfioConfigurer = vfio.NewConfigurer(vfio.NewSysfs(), vfio.NewNetlink(), np.vfLockDir)
+	if record, ok := np.netdb.(vfioGUIDRecord); ok {
+		np.vfioConfigurer.GUIDRecord = record.RecordedIbGUIDs
+	}
 	np.vfioCDI = &cdi.Writer{DriverName: np.driverName, SpecDir: np.cdiDir}
 	np.vfioRestoreRetried = set.New[types.UID]()
 	if lister, ok := np.netdb.(vfioSpecLister); ok {

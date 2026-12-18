@@ -35,6 +35,7 @@ import (
 	"k8s.io/dynamic-resource-allocation/api/metadata/install"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"sigs.k8s.io/dranet/pkg/vfio"
 	"sigs.k8s.io/dranet/pkg/vfio/cdi"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
 )
@@ -86,6 +87,34 @@ func TestVfioCDIDevice(t *testing.T) {
 		if n.UID == nil || *n.UID != qemuUID || n.GID == nil || *n.GID != qemuGID || n.FileMode == nil || *n.FileMode != os.FileMode(vfioDevFileMode) {
 			t.Errorf("device node %+v: want qemu-owned 0660", n)
 		}
+	}
+}
+
+// The metadata of an InfiniBand VF carries the GUID prepare set, and the
+// inventory republishes it; other devices keep the published attributes.
+func TestPublishAppliedGUIDs(t *testing.T) {
+	inventory := newFakeInventoryDB()
+	np := &NetworkDriver{netdb: inventory}
+	stale := "0a00000100000002"
+	attributes := map[string]resourceapi.DeviceAttribute{vfio.AttrDomain + "/portGUID": {StringValue: &stale}}
+	state := &vfio.HostState{Mode: vfio.ModeInfiniband, OrigNodeGUID: "0a00000100000001", OrigPortGUID: stale}
+	np.publishAppliedGUIDs(attributes, state, &vfio.ClaimParams{GUID: "02aa00000000beef"})
+	for _, name := range []string{"nodeGUID", "portGUID"} {
+		if got := attributes[vfio.AttrDomain+"/"+name].StringValue; got == nil || *got != "02aa00000000beef" {
+			t.Errorf("%s = %v, want the claim's GUID", name, got)
+		}
+	}
+	if got := inventory.rescanCalls.Load(); got != 1 {
+		t.Errorf("rescans = %d, want 1", got)
+	}
+
+	attributes = map[string]resourceapi.DeviceAttribute{vfio.AttrDomain + "/portGUID": {StringValue: &stale}}
+	np.publishAppliedGUIDs(attributes, &vfio.HostState{Mode: vfio.ModePassthrough}, &vfio.ClaimParams{GUID: "02aa00000000beef"})
+	if got := *attributes[vfio.AttrDomain+"/portGUID"].StringValue; got != stale || len(attributes) != 1 {
+		t.Errorf("a whole PF's attributes changed: %v", attributes)
+	}
+	if got := inventory.rescanCalls.Load(); got != 1 {
+		t.Errorf("rescans = %d after a whole PF, want still 1", got)
 	}
 }
 

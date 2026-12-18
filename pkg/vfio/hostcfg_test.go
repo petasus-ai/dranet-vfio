@@ -17,6 +17,8 @@ limitations under the License.
 package vfio
 
 import (
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net"
@@ -28,6 +30,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/sys/unix"
 	"k8s.io/utils/ptr"
 )
 
@@ -62,8 +65,14 @@ func (f *fakeSysfs) GetDriver(dev string) (string, error) {
 	}
 	return d, nil
 }
-func (f *fakeSysfs) GetPfPci(dev string) (string, error)   { return f.pfPci[dev], nil }
-func (f *fakeSysfs) GetPfName(pf string) (string, error)   { return f.pfName[pf], nil }
+func (f *fakeSysfs) GetPfPci(dev string) (string, error) { return f.pfPci[dev], nil }
+func (f *fakeSysfs) GetPfName(pf string) (string, error) {
+	name, ok := f.pfName[pf]
+	if !ok {
+		return "", fmt.Errorf("failed to read net dir for PF %s", pf)
+	}
+	return name, nil
+}
 func (f *fakeSysfs) GetVfIndex(pf, vf string) (int, error) { return f.vfIndex[vf], nil }
 func (f *fakeSysfs) GetUplinkPort(pfName string) (PortID, error) {
 	port, ok := f.uplinkPort[pfName]
@@ -102,6 +111,8 @@ type fakeNetlink struct {
 	joinPvid uint16
 	// dumpMisses is how many next BridgeVlanList dumps leave a port out.
 	dumpMisses map[int32]int
+	// frozenGUIDs makes the VF GUID setters succeed without effect.
+	frozenGUIDs bool
 }
 
 func newFakeNetlink() *fakeNetlink {
@@ -223,6 +234,48 @@ func (f *fakeNetlink) LinkSetVfRate(link netlink.Link, vf, minRate, maxRate int)
 		info.MinTxRate, info.MaxTxRate = minRate, maxRate
 	}
 	return err
+}
+
+func (f *fakeNetlink) LinkSetVfSpoofchk(link netlink.Link, vf int, check bool) error {
+	if err := f.record(fmt.Sprintf("vf-spoofchk %s %d %v", link.Attrs().Name, vf, check)); err != nil {
+		return err
+	}
+	f.vfInfo[link.Attrs().Name][vf].Spoofchk = ptr.To(check)
+	return nil
+}
+func (f *fakeNetlink) LinkSetVfNodeGUID(link netlink.Link, vf int, guid net.HardwareAddr) error {
+	return f.setVfGUID(link, vf, guid, "node")
+}
+func (f *fakeNetlink) LinkSetVfPortGUID(link netlink.Link, vf int, guid net.HardwareAddr) error {
+	return f.setVfGUID(link, vf, guid, "port")
+}
+func (f *fakeNetlink) setVfGUID(link netlink.Link, vf int, guid net.HardwareAddr, which string) error {
+	if err := f.record(fmt.Sprintf("vf-%s-guid %s %d %s", which, link.Attrs().Name, vf, hex.EncodeToString(guid))); err != nil {
+		return err
+	}
+	if f.frozenGUIDs {
+		return nil
+	}
+	vfs := f.vfIbGuids[link.Attrs().Name]
+	g := vfs[vf]
+	if which == "node" {
+		copy(g.NodeGUID[:], guid)
+	} else {
+		copy(g.PortGUID[:], guid)
+	}
+	vfs[vf] = g
+	return nil
+}
+
+// spoofchkCalls are the VF spoof checking calls made, in order.
+func (f *fakeNetlink) spoofchkCalls() []string {
+	var out []string
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, "vf-spoofchk ") {
+			out = append(out, call)
+		}
+	}
+	return out
 }
 
 // rateCalls are the VF rate calls made, in order.
@@ -531,11 +584,13 @@ func TestApplyPassthrough(t *testing.T) {
 		t.Fatalf("unexpected result: %#v, %v", state, err)
 	}
 
-	// Any VF option on a passthrough device fails prepare.
-	for _, params := range []*ClaimParams{{MAC: "02:00:00:aa:bb:cc"}, {MaxTxRate: ptr.To(1000)}} {
-		_, err = planAndApply(configurer, Spec{PCIAddress: "0000:0c:00.2"}, params, nil)
-		if err == nil || !strings.Contains(err.Error(), "handed through without host-side configuration") {
-			t.Fatalf("expected passthrough option rejection, got %v", err)
+	// An Ethernet VF option on an InfiniBand VF or a PF fails prepare.
+	for _, pci := range []string{"0000:0c:00.2", "0000:51:00.0"} {
+		for _, params := range []*ClaimParams{{MAC: "02:00:00:aa:bb:cc"}, {MaxTxRate: ptr.To(1000)}} {
+			_, err = planAndApply(configurer, Spec{PCIAddress: pci}, params, nil)
+			if err == nil || !strings.Contains(err.Error(), "takes no Ethernet VF configuration") {
+				t.Fatalf("%s: expected an option rejection, got %v", pci, err)
+			}
 		}
 	}
 }
@@ -824,4 +879,341 @@ func planAndApply(c *Configurer, spec Spec, params *ClaimParams, prior *HostStat
 		return nil, err
 	}
 	return state, c.Apply(state, params)
+}
+
+const (
+	testIbVF = "0000:0c:00.2"
+	testIbPF = "0000:0c:00.0"
+	// The VF's own GUIDs, as sriov-daemon derives them.
+	ibNodeGUID = "0a00000100000001"
+	ibPortGUID = "0a00000100000002"
+	vmGUID     = "02aa00000000beef"
+)
+
+func guidOf(s string) [8]byte {
+	var g [8]byte
+	b, _ := hex.DecodeString(s)
+	copy(g[:], b)
+	return g
+}
+
+// ibFixture is an InfiniBand VF (VF 1 of PF netdev ibp12s0) carrying its own
+// GUIDs, and a whole InfiniBand PF.
+func ibFixture() (*fakeSysfs, *fakeNetlink, *Configurer) {
+	sysfs := &fakeSysfs{
+		isVf:    map[string]bool{testIbVF: true, "0000:51:00.0": false},
+		class:   map[string]string{testIbVF: "0x020700", "0000:51:00.0": "0x020700"},
+		driver:  map[string]string{testIbVF: "vfio-pci", "0000:51:00.0": "vfio-pci"},
+		pfPci:   map[string]string{testIbVF: testIbPF},
+		pfName:  map[string]string{testIbPF: "ibp12s0"},
+		vfIndex: map[string]int{testIbVF: 1},
+	}
+	nlops := newFakeNetlink()
+	nlops.addLink("ibp12s0", "ipoib", 5, 0, 4092)
+	nlops.vfIbGuids = map[string]map[int]VfIbGUID{"ibp12s0": {
+		0: {NodeGUID: guidOf("0a00000000000001"), PortGUID: guidOf("0a00000000000002")},
+		1: {NodeGUID: guidOf(ibNodeGUID), PortGUID: guidOf(ibPortGUID)},
+	}}
+	return sysfs, nlops, NewConfigurer(sysfs, nlops, "/tmp")
+}
+
+// vfGUIDs reads back what the fake PF reports for a VF.
+func (f *fakeNetlink) vfGUIDs(pf string, vf int) (node, port string) {
+	g := f.vfIbGuids[pf][vf]
+	return guidBytesToString(g.NodeGUID), guidBytesToString(g.PortGUID)
+}
+
+// A claim GUID becomes the VF's node and port GUID; unprepare puts the VF's
+// own back.
+func TestApplyIbVfGUID(t *testing.T) {
+	_, nlops, configurer := ibFixture()
+	params := &ClaimParams{GUID: vmGUID}
+	state, err := planAndApply(configurer, Spec{PCIAddress: testIbVF}, params, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Mode != ModeInfiniband || state.PfName != "ibp12s0" || state.VfIndex != 1 || state.PfPci != testIbPF ||
+		state.OrigNodeGUID != ibNodeGUID || state.OrigPortGUID != ibPortGUID {
+		t.Fatalf("unexpected state: %#v", state)
+	}
+	if node, port := nlops.vfGUIDs("ibp12s0", 1); node != vmGUID || port != vmGUID {
+		t.Fatalf("VF GUIDs = %s %s, want %s for both", node, port, vmGUID)
+	}
+	if node, port := AppliedIbGUIDs(state, params); node != vmGUID || port != vmGUID {
+		t.Fatalf("AppliedIbGUIDs = %s %s", node, port)
+	}
+	if errs := configurer.Restore(state); len(errs) > 0 {
+		t.Fatalf("restore errors: %v", errs)
+	}
+	if node, port := nlops.vfGUIDs("ibp12s0", 1); node != ibNodeGUID || port != ibPortGUID {
+		t.Fatalf("restored VF GUIDs = %s %s, want %s %s", node, port, ibNodeGUID, ibPortGUID)
+	}
+	if node, _ := nlops.vfGUIDs("ibp12s0", 0); node != "0a00000000000001" {
+		t.Fatalf("another VF changed: %s", node)
+	}
+}
+
+// Without a claim GUID the VF gets its own back, whatever an earlier claim
+// left on it.
+func TestApplyIbVfWithoutClaimGUID(t *testing.T) {
+	_, nlops, configurer := ibFixture()
+	nlops.vfIbGuids["ibp12s0"][1] = VfIbGUID{NodeGUID: guidOf(vmGUID), PortGUID: guidOf(vmGUID)}
+	configurer.GUIDRecord = func(pci string) (string, string) {
+		if pci == testIbVF {
+			return ibNodeGUID, ibPortGUID
+		}
+		return "", ""
+	}
+	params := &ClaimParams{}
+	state, err := planAndApply(configurer, Spec{PCIAddress: testIbVF}, params, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node, port := nlops.vfGUIDs("ibp12s0", 1); node != ibNodeGUID || port != ibPortGUID {
+		t.Fatalf("VF GUIDs = %s %s, want its own %s %s", node, port, ibNodeGUID, ibPortGUID)
+	}
+	if node, port := AppliedIbGUIDs(state, params); node != ibNodeGUID || port != ibPortGUID {
+		t.Fatalf("AppliedIbGUIDs = %s %s", node, port)
+	}
+}
+
+// The VF's own GUIDs come from sriov-daemon's record, else from an earlier
+// prepare's originals, else from the PF.
+func TestIbVfBaselineOrder(t *testing.T) {
+	recorded := func(string) (string, string) { return "0b00000000000001", "0b00000000000002" }
+	prior := &HostState{Mode: ModeInfiniband, VfPci: testIbVF, OrigNodeGUID: "0c00000000000001", OrigPortGUID: "0c00000000000002"}
+	for _, tc := range []struct {
+		name       string
+		record     func(string) (string, string)
+		prior      *HostState
+		node, port string
+	}{
+		{"record", recorded, prior, "0b00000000000001", "0b00000000000002"},
+		{"prior", func(string) (string, string) { return "", "" }, prior, "0c00000000000001", "0c00000000000002"},
+		{"prior of another device", nil, &HostState{VfPci: "0000:0c:00.3", OrigNodeGUID: "0c00000000000001", OrigPortGUID: "0c00000000000002"}, ibNodeGUID, ibPortGUID},
+		{"prior without GUIDs", nil, &HostState{Mode: ModePassthrough, VfPci: testIbVF}, ibNodeGUID, ibPortGUID},
+		{"live", nil, nil, ibNodeGUID, ibPortGUID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, configurer := ibFixture()
+			configurer.GUIDRecord = tc.record
+			state, err := configurer.Plan(Spec{PCIAddress: testIbVF}, &ClaimParams{GUID: vmGUID}, tc.prior)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.OrigNodeGUID != tc.node || state.OrigPortGUID != tc.port {
+				t.Fatalf("originals = %s %s, want %s %s", state.OrigNodeGUID, state.OrigPortGUID, tc.node, tc.port)
+			}
+		})
+	}
+}
+
+// A failed setter or a read-back that does not show the GUID fails prepare
+// and leaves the VF with its own GUIDs.
+func TestApplyIbVfRollback(t *testing.T) {
+	_, nlops, configurer := ibFixture()
+	nlops.failOn["vf-port-guid ibp12s0 1 "+vmGUID] = fmt.Errorf("EINVAL")
+	_, err := planAndApply(configurer, Spec{PCIAddress: testIbVF}, &ClaimParams{GUID: vmGUID}, nil)
+	if err == nil || !strings.Contains(err.Error(), "port GUID") {
+		t.Fatalf("expected a port GUID error, got %v", err)
+	}
+	if node, port := nlops.vfGUIDs("ibp12s0", 1); node != ibNodeGUID || port != ibPortGUID {
+		t.Fatalf("VF GUIDs after rollback = %s %s, want %s %s", node, port, ibNodeGUID, ibPortGUID)
+	}
+
+	_, nlops, configurer = ibFixture()
+	nlops.frozenGUIDs = true
+	_, err = planAndApply(configurer, Spec{PCIAddress: testIbVF}, &ClaimParams{GUID: vmGUID}, nil)
+	if err == nil || !strings.Contains(err.Error(), "not applied") {
+		t.Fatalf("expected a read-back error, got %v", err)
+	}
+	nlops.hasCall(t, "vf-port-guid ibp12s0 1 "+ibPortGUID)
+}
+
+// A restore whose node GUID setter fails still puts the port GUID back, and
+// reports the failure.
+func TestRestoreIbVfSetsEachGUID(t *testing.T) {
+	_, nlops, configurer := ibFixture()
+	state, err := planAndApply(configurer, Spec{PCIAddress: testIbVF}, &ClaimParams{GUID: vmGUID}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nlops.failOn["vf-node-guid ibp12s0 1 "+ibNodeGUID] = fmt.Errorf("EIO")
+	errs := configurer.Restore(state)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "node GUID") {
+		t.Fatalf("restore errors = %v, want the node GUID failure", errs)
+	}
+	if node, port := nlops.vfGUIDs("ibp12s0", 1); node != vmGUID || port != ibPortGUID {
+		t.Fatalf("VF GUIDs = %s %s, want node %s left and port %s restored", node, port, vmGUID, ibPortGUID)
+	}
+}
+
+// A VF whose own GUIDs or PF netdev are unknown is handed through untouched,
+// and a claim GUID for it fails prepare.
+func TestIbVfUnknownBaseline(t *testing.T) {
+	for name, breakIt := range map[string]func(*fakeSysfs, *fakeNetlink){
+		"no GUIDs":   func(_ *fakeSysfs, nl *fakeNetlink) { nl.vfIbGuids = nil },
+		"zero GUIDs": func(_ *fakeSysfs, nl *fakeNetlink) { nl.vfIbGuids["ibp12s0"][1] = VfIbGUID{} },
+		"no netdev":  func(fs *fakeSysfs, _ *fakeNetlink) { delete(fs.pfName, testIbPF) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			sysfs, nlops, configurer := ibFixture()
+			breakIt(sysfs, nlops)
+			if _, err := planAndApply(configurer, Spec{PCIAddress: testIbVF}, &ClaimParams{GUID: vmGUID}, nil); err == nil ||
+				!strings.Contains(err.Error(), "cannot set the GUID") {
+				t.Fatalf("expected a refused GUID, got %v", err)
+			}
+			state, err := planAndApply(configurer, Spec{PCIAddress: testIbVF}, &ClaimParams{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Mode != ModePassthrough || state.PfPci != testIbPF || len(nlops.calls) != 0 {
+				t.Fatalf("state %#v, calls %v; want an untouched passthrough", state, nlops.calls)
+			}
+		})
+	}
+}
+
+// A whole InfiniBand PF keeps its hardware GUID; a GUID for an Ethernet
+// function fails prepare.
+func TestGUIDOnOtherFunctions(t *testing.T) {
+	_, nlops, configurer := ibFixture()
+	state, err := planAndApply(configurer, Spec{PCIAddress: "0000:51:00.0"}, &ClaimParams{GUID: vmGUID}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Mode != ModePassthrough || len(nlops.calls) != 0 {
+		t.Fatalf("whole PF: state %#v, calls %v; want an untouched passthrough", state, nlops.calls)
+	}
+	if node, port := AppliedIbGUIDs(state, &ClaimParams{GUID: vmGUID}); node != "" || port != "" {
+		t.Fatalf("AppliedIbGUIDs of a whole PF = %s %s", node, port)
+	}
+
+	sysfs, _, configurer := legacyFixture()
+	if _, err := planAndApply(configurer, Spec{PCIAddress: testVF}, &ClaimParams{GUID: vmGUID}, nil); err == nil ||
+		!strings.Contains(err.Error(), "takes no guid") {
+		t.Fatalf("Ethernet VF: expected a refused GUID, got %v", err)
+	}
+	sysfs.isVf[testVF] = false
+	if _, err := planAndApply(configurer, Spec{PCIAddress: testVF}, &ClaimParams{GUID: vmGUID}, nil); err == nil ||
+		!strings.Contains(err.Error(), "takes no guid") {
+		t.Fatalf("Ethernet PF: expected a refused GUID, got %v", err)
+	}
+}
+
+// A legacy VF given a MAC gets spoof checking on, after the MAC; the
+// restore turns it back before it clears the MAC.
+func TestApplyLegacySpoofchk(t *testing.T) {
+	_, nlops, configurer := legacyFixture()
+	nlops.vfInfo["enp8s0f0"][3].Spoofchk = ptr.To(false)
+	state, err := planAndApply(configurer, Spec{PCIAddress: testVF}, &ClaimParams{MAC: "02:00:00:aa:bb:cc"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.OrigSpoofchk == nil || *state.OrigSpoofchk {
+		t.Fatalf("OrigSpoofchk = %v, want false", state.OrigSpoofchk)
+	}
+	if got, want := nlops.calls[:3], []string{"vf-mac enp8s0f0 3 02:00:00:aa:bb:cc", "vf-spoofchk enp8s0f0 3 true", "vf-vlan enp8s0f0 3 0"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls = %v, want %v first", nlops.calls, want)
+	}
+
+	// A known false survives the checkpoint.
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored HostState
+	if err := json.Unmarshal(data, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.OrigSpoofchk == nil || *stored.OrigSpoofchk {
+		t.Fatalf("stored OrigSpoofchk = %v from %s, want false", stored.OrigSpoofchk, data)
+	}
+
+	nlops.calls = nil
+	if errs := configurer.Restore(&stored); len(errs) > 0 {
+		t.Fatalf("restore errors: %v", errs)
+	}
+	if got, want := nlops.calls[:2], []string{"vf-spoofchk enp8s0f0 3 false", "vf-mac enp8s0f0 3 aa:bb:cc:dd:ee:03"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("restore calls = %v, want %v first", nlops.calls, want)
+	}
+}
+
+// Without a MAC the VF gets its original spoof checking, whatever an earlier
+// claim set; an original on stays on; an unreported one is left alone, and
+// so is a switchdev VF's.
+func TestLegacySpoofchkCases(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		orig      *bool
+		mac       string
+		switchdev bool
+		want      []string
+	}{
+		{"no MAC", ptr.To(false), "", false, []string{"vf-spoofchk enp8s0f0 3 false"}},
+		{"originally on", ptr.To(true), "02:00:00:aa:bb:cc", false, []string{"vf-spoofchk enp8s0f0 3 true"}},
+		{"unreported", nil, "02:00:00:aa:bb:cc", false, nil},
+		{"switchdev", ptr.To(false), "02:00:00:aa:bb:cc", true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture, pf := legacyFixture, "enp8s0f0"
+			if tc.switchdev {
+				fixture, pf = switchdevFixture, "enp8s0f0np0"
+			}
+			_, nlops, configurer := fixture()
+			nlops.vfInfo[pf][3].Spoofchk = tc.orig
+			state, err := planAndApply(configurer, Spec{PCIAddress: testVF}, &ClaimParams{MAC: tc.mac}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := nlops.spoofchkCalls(); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("spoof checking calls = %v, want %v", got, tc.want)
+			}
+			if tc.switchdev && state.OrigSpoofchk != nil {
+				t.Fatalf("switchdev state records spoof checking: %v", *state.OrigSpoofchk)
+			}
+		})
+	}
+}
+
+// A prior from a driver that left spoof checking alone holds none: the
+// kernel still reports the original.
+func TestLegacySpoofchkFromAnOlderPrior(t *testing.T) {
+	_, nlops, configurer := legacyFixture()
+	nlops.vfInfo["enp8s0f0"][3].Spoofchk = ptr.To(false)
+	prior := &HostState{Mode: ModeLegacy, VfPci: testVF, PfName: "enp8s0f0", VfIndex: 3, OrigMAC: "00:11:22:33:44:55"}
+	state, err := configurer.Plan(Spec{PCIAddress: testVF}, &ClaimParams{MAC: "02:00:00:aa:bb:cc"}, prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.OrigMAC != "00:11:22:33:44:55" || state.OrigSpoofchk == nil || *state.OrigSpoofchk {
+		t.Fatalf("state %#v, OrigSpoofchk %v; want the prior's MAC and a known false", state, state.OrigSpoofchk)
+	}
+}
+
+// A PF driver without the setting only logs; any other failure fails prepare
+// and rolls back.
+func TestLegacySpoofchkFailures(t *testing.T) {
+	_, nlops, configurer := legacyFixture()
+	nlops.vfInfo["enp8s0f0"][3].Spoofchk = ptr.To(false)
+	nlops.failOn["vf-spoofchk enp8s0f0 3 true"] = unix.EOPNOTSUPP
+	nlops.failOn["vf-spoofchk enp8s0f0 3 false"] = unix.EOPNOTSUPP
+	state, err := planAndApply(configurer, Spec{PCIAddress: testVF}, &ClaimParams{MAC: "02:00:00:aa:bb:cc"}, nil)
+	if err != nil {
+		t.Fatalf("unsupported spoof checking failed prepare: %v", err)
+	}
+	if errs := configurer.Restore(state); len(errs) > 0 {
+		t.Fatalf("unsupported spoof checking failed restore: %v", errs)
+	}
+
+	_, nlops, configurer = legacyFixture()
+	nlops.vfInfo["enp8s0f0"][3].Spoofchk = ptr.To(false)
+	nlops.failOn["vf-spoofchk enp8s0f0 3 true"] = fmt.Errorf("EINVAL")
+	if _, err := planAndApply(configurer, Spec{PCIAddress: testVF}, &ClaimParams{MAC: "02:00:00:aa:bb:cc"}, nil); err == nil ||
+		!strings.Contains(err.Error(), "spoof checking") {
+		t.Fatalf("expected a spoof checking error, got %v", err)
+	}
+	if got, want := nlops.calls[len(nlops.calls)-2:], []string{"vf-spoofchk enp8s0f0 3 false", "vf-mac enp8s0f0 3 aa:bb:cc:dd:ee:03"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("rollback calls = %v, want %v last", nlops.calls, want)
+	}
 }

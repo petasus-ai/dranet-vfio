@@ -60,25 +60,25 @@ func TestParseClaimParams(t *testing.T) {
 
 	// Config for another request is ignored.
 	params, err = ParseClaimParams(claim, testDriver, result("other"))
-	if err != nil || len(params.setFields()) > 0 {
+	if err != nil || len(params.ethernetFields()) > 0 {
 		t.Fatalf("expected empty params, got %#v, %v", params, err)
 	}
 
 	// Config of another driver is ignored.
 	params, err = ParseClaimParams(claimWithConfig("other.driver", "nic", `{"mac":"x"}`), testDriver, result("nic"))
-	if err != nil || len(params.setFields()) > 0 {
+	if err != nil || len(params.ethernetFields()) > 0 {
 		t.Fatalf("expected empty params, got %#v, %v", params, err)
 	}
 
 	// No allocation at all.
 	params, err = ParseClaimParams(&resourceapi.ResourceClaim{}, testDriver, result("nic"))
-	if err != nil || len(params.setFields()) > 0 {
+	if err != nil || len(params.ethernetFields()) > 0 {
 		t.Fatalf("expected empty params, got %#v, %v", params, err)
 	}
 
 	// Empty parameters payload.
 	params, err = ParseClaimParams(claimWithConfig(testDriver, "nic", ""), testDriver, result("nic"))
-	if err != nil || len(params.setFields()) > 0 {
+	if err != nil || len(params.ethernetFields()) > 0 {
 		t.Fatalf("expected empty params, got %#v, %v", params, err)
 	}
 }
@@ -117,6 +117,12 @@ func TestParseClaimParamsValidation(t *testing.T) {
 		{"negative rate", `{"maxTxRate":-1}`, "maxTxRate must be 0-2147483647"},
 		{"rate overflow", `{"maxTxRate":2147483648}`, "maxTxRate must be 0-2147483647"},
 		{"fractional rate", `{"maxTxRate":1.5}`, "cannot unmarshal"},
+		{"guid", `{"guid":"02aa00000000beef"}`, ""},
+		{"uppercase guid", `{"guid":"02AA00000000BEEF"}`, "16 lowercase hex digits"},
+		{"separated guid", `{"guid":"02:aa:00:00:00:00:be:ef"}`, "16 lowercase hex digits"},
+		{"short guid", `{"guid":"02aa0000beef"}`, "16 lowercase hex digits"},
+		{"zero guid", `{"guid":"0000000000000000"}`, "reserved"},
+		{"all-ones guid", `{"guid":"ffffffffffffffff"}`, "reserved"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,5 +137,44 @@ func TestParseClaimParamsValidation(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+// A guid that reaches two of the claim's devices of this driver fails both;
+// one guid per request, or another driver's device, is fine.
+func TestParseClaimParamsSharedGUID(t *testing.T) {
+	allocated := func(request, device string) resourceapi.DeviceRequestAllocationResult {
+		return resourceapi.DeviceRequestAllocationResult{Request: request, Driver: testDriver, Pool: "node-1", Device: device}
+	}
+	withResults := func(claim *resourceapi.ResourceClaim, results ...resourceapi.DeviceRequestAllocationResult) *resourceapi.ResourceClaim {
+		claim.Status.Allocation.Devices.Results = results
+		return claim
+	}
+
+	// A request for two devices.
+	a, b := allocated("ib", "pci-a"), allocated("ib", "pci-b")
+	claim := withResults(claimWithConfig(testDriver, "ib", `{"guid":"02aa00000000beef"}`), a, b)
+	for _, r := range []resourceapi.DeviceRequestAllocationResult{a, b} {
+		if _, err := ParseClaimParams(claim, testDriver, r); err == nil || !strings.Contains(err.Error(), "names one port") {
+			t.Fatalf("%s: err = %v, want a shared GUID refused", r.Device, err)
+		}
+	}
+
+	// One config for two requests.
+	a, b = allocated("ib0", "pci-a"), allocated("ib1", "pci-b")
+	claim = withResults(claimWithConfig(testDriver, "", `{"guid":"02aa00000000beef"}`), a, b)
+	if _, err := ParseClaimParams(claim, testDriver, a); err == nil || !strings.Contains(err.Error(), "names one port") {
+		t.Fatalf("err = %v, want a shared GUID refused", err)
+	}
+
+	// A GUID per request; the other driver's device does not count.
+	claim = withResults(claimWithConfig(testDriver, "ib0", `{"guid":"02aa00000000beef"}`), a, b,
+		resourceapi.DeviceRequestAllocationResult{Request: "ib0", Driver: "other.driver", Pool: "node-1", Device: "gpu-0"})
+	claim.Status.Allocation.Devices.Config = append(claim.Status.Allocation.Devices.Config,
+		claimWithConfig(testDriver, "ib1", `{"guid":"02aa00000000cafe"}`).Status.Allocation.Devices.Config...)
+	for _, r := range []resourceapi.DeviceRequestAllocationResult{a, b} {
+		if _, err := ParseClaimParams(claim, testDriver, r); err != nil {
+			t.Fatalf("%s: %v", r.Device, err)
+		}
 	}
 }

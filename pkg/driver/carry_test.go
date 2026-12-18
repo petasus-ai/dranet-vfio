@@ -41,6 +41,7 @@ import (
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
 	drapbv1beta1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
+	"k8s.io/utils/ptr"
 	"k8s.io/utils/set"
 	"sigs.k8s.io/dranet/pkg/vfio"
 	"sigs.k8s.io/dranet/pkg/vfio/cdi"
@@ -79,6 +80,10 @@ func fullCarryDeviceConfig() CarryDeviceConfig {
 			VfIndex: 2,
 			Vlan:    3001,
 			OrigMAC: "02:00:00:00:00:03",
+			// Known false: stored, not left out.
+			OrigSpoofchk: ptr.To(false),
+			OrigNodeGUID: "0a00000100000001",
+			OrigPortGUID: "0a00000100000002",
 		},
 		VfioDevices: []LinuxDevice{{
 			Path:     "/dev/vfio/12",
@@ -465,6 +470,9 @@ func TestInitCarryRegistersTheVfioTelemetry(t *testing.T) {
 	np.initCarry()
 	if np.vfioTelemetry == nil {
 		t.Fatal("no telemetry for a vfio inventory")
+	}
+	if np.vfioConfigurer.GUIDRecord == nil {
+		t.Error("the configurer does not read the inventory's GUID record")
 	}
 	if !prometheus.Unregister(np.vfioTelemetry) {
 		t.Error("the telemetry is not registered with the default registry")
