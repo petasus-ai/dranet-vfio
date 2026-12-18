@@ -325,6 +325,8 @@ type uplinkState struct {
 	// speedMbps is the uplink's own link speed when it is not the PF (a
 	// bond of PFs: VF-LAG); 0 otherwise or when unknown.
 	speedMbps int
+	// mtu is the uplink's MTU, which caps the VFs' frames; 0 when unknown.
+	mtu int
 }
 
 // uplinkResolver memoizes uplinkState per PF within one sync pass and fetches
@@ -349,6 +351,11 @@ func (r *uplinkResolver) stateFor(pfName string) *uplinkState {
 		return st
 	}
 	st.uplink = uplink
+	if link, err := r.netlink.LinkByName(uplink); err != nil {
+		klog.V(4).Infof("vfio inventory: no MTU for uplink %s: %v", uplink, err)
+	} else if mtu := link.Attrs().MTU; mtu > 0 {
+		st.mtu = mtu
+	}
 	if uplink != pfName {
 		if speed, err := r.sysfs.GetNetdevLinkSpeed(uplink); err != nil {
 			klog.V(4).Infof("vfio inventory: no link speed for uplink %s: %v", uplink, err)
@@ -539,6 +546,9 @@ func (inv *Inventory) buildDevice(spec *Spec, up *uplinkState) resourceapi.Devic
 		if up.speedMbps > 0 {
 			device.Attributes[AttrDomain+"/uplinkLinkSpeedMbps"] = resourceapi.DeviceAttribute{IntValue: ptr.To(int64(up.speedMbps))}
 		}
+		if up.mtu > 0 {
+			device.Attributes[AttrDomain+"/uplinkMtu"] = resourceapi.DeviceAttribute{IntValue: ptr.To(int64(up.mtu))}
+		}
 		if up.bridge != "" {
 			device.Attributes[AttrDomain+"/bridge"] = resourceapi.DeviceAttribute{StringValue: ptr.To(up.bridge)}
 		}
@@ -657,6 +667,13 @@ func (inv *Inventory) GetRDMADeviceName(deviceName string) (string, error) {
 // GetDeviceConfig returns no provider-side configuration.
 func (inv *Inventory) GetDeviceConfig(_ string) (*apis.NetworkConfig, bool) {
 	return nil, false
+}
+
+// RecordedIbGUIDs returns the node and port GUID sriov-daemon recorded for
+// the function at pci ("" when unknown).
+func (inv *Inventory) RecordedIbGUIDs(pci string) (node, port string) {
+	node, port, _ = inv.ibGuids.Lookup(pci)
+	return node, port
 }
 
 // RequestRescan triggers an immediate hardware rescan and republish check.

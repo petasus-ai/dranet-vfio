@@ -17,6 +17,8 @@ limitations under the License.
 package vfio
 
 import (
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -26,17 +28,21 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
 )
 
 // Mode identifies how the allocated device is handled: eswitch legacy or
-// eswitch switchdev (both Ethernet SR-IOV VFs), or passthrough — the device
-// is handed through as-is (Ethernet PFs and all InfiniBand devices).
+// eswitch switchdev (both Ethernet SR-IOV VFs), infiniband (an InfiniBand VF
+// whose GUIDs the driver sets via its PF), or passthrough — the device is
+// handed through as-is (PFs, and an InfiniBand VF whose own GUIDs are
+// unknown).
 type Mode string
 
 const (
 	ModeLegacy      Mode = "legacy"
 	ModeSwitchdev   Mode = "switchdev"
+	ModeInfiniband  Mode = "infiniband"
 	ModePassthrough Mode = "passthrough"
 )
 
@@ -52,6 +58,7 @@ var zeroMAC = net.HardwareAddr{0, 0, 0, 0, 0, 0}
 // device, persisted so that unprepare can restore what prepare changed. In
 // passthrough mode only Mode and VfPci are populated (plus PfPci for an
 // InfiniBand VF): VfPci holds the allocated device's own PCI address.
+// Infiniband mode adds PfName, VfIndex and the original GUIDs.
 type HostState struct {
 	Mode    Mode   `json:"mode"`
 	VfPci   string `json:"vfPci"`
@@ -74,6 +81,16 @@ type HostState struct {
 	OrigVlan      int    `json:"origVlan"`
 	OrigLinkState uint32 `json:"origLinkState,omitempty"`
 
+	// OrigSpoofchk is the VF's spoof checking (legacy only); nil when the PF
+	// does not report it, and prepare then leaves it alone.
+	OrigSpoofchk *bool `json:"origSpoofchk,omitempty"`
+
+	// OrigNodeGUID and OrigPortGUID are an InfiniBand VF's own GUIDs (16 hex
+	// digits): a prepare without a claim GUID sets them, and so does the
+	// restore.
+	OrigNodeGUID string `json:"origNodeGuid,omitempty"`
+	OrigPortGUID string `json:"origPortGuid,omitempty"`
+
 	// OrigRepMTU is the representor's MTU before prepare changed it
 	// (switchdev only), so rollback and unprepare can put it back.
 	OrigRepMTU int `json:"origRepMtu,omitempty"`
@@ -93,6 +110,10 @@ type Configurer struct {
 
 	// acquireLock takes the per-bridge lock in lockDir.
 	acquireLock func(dir, bridge string) (*Lock, error)
+
+	// GUIDRecord returns the node and port GUID sriov-daemon recorded for the
+	// function at a PCI address ("" when unknown); nil without a record.
+	GUIDRecord func(pci string) (node, port string)
 }
 
 // NewConfigurer creates a Configurer.
@@ -160,8 +181,14 @@ func (c *Configurer) Plan(spec Spec, params *ClaimParams, prior *HostState) (*Ho
 		return nil, fmt.Errorf("device %s is bound to %s, expected vfio-pci", spec.PCIAddress, driver)
 	}
 
-	if isVf && isEthernetClass(class) {
+	switch {
+	case isVf && isEthernetClass(class):
+		if params.GUID != "" {
+			return nil, fmt.Errorf("device %s (Ethernet VF) takes no guid: it applies to InfiniBand functions only", spec.PCIAddress)
+		}
 		return c.planVf(spec, params, prior)
+	case isVf && isInfiniBandClass(class):
+		return c.planIbVf(spec, params, prior)
 	}
 	return c.planPassthrough(spec, params, isVf, class)
 }
@@ -198,11 +225,13 @@ func (c *Configurer) planVf(spec Spec, params *ClaimParams, prior *HostState) (*
 	if params.Vlan != nil {
 		state.Vlan = *params.Vlan
 	}
-	if prior != nil && prior.VfPci == spec.PCIAddress {
+	reused := prior != nil && prior.VfPci == spec.PCIAddress
+	if reused {
 		state.OrigMAC = prior.OrigMAC
 		state.OrigVlan = prior.OrigVlan
 		state.OrigLinkState = prior.OrigLinkState
 		state.OrigRepMTU = prior.OrigRepMTU
+		state.OrigSpoofchk = prior.OrigSpoofchk
 	} else {
 		vfInfo, err := c.netlink.LinkGetVfInfo(pfName, vfIndex)
 		if err != nil {
@@ -211,6 +240,19 @@ func (c *Configurer) planVf(spec Spec, params *ClaimParams, prior *HostState) (*
 		state.OrigMAC = vfInfo.Mac.String()
 		state.OrigVlan = vfInfo.Vlan
 		state.OrigLinkState = vfInfo.LinkState
+		state.OrigSpoofchk = vfInfo.Spoofchk
+	}
+	// A prior without spoof checking comes from a prepare that left it alone,
+	// so the kernel still reports the original.
+	if reused && mode == ModeLegacy && state.OrigSpoofchk == nil {
+		if vfInfo, err := c.netlink.LinkGetVfInfo(pfName, vfIndex); err != nil {
+			klog.Warningf("could not read the spoof checking of VF %d on PF %s, leaving it alone: %v", vfIndex, pfName, err)
+		} else {
+			state.OrigSpoofchk = vfInfo.Spoofchk
+		}
+	}
+	if mode != ModeLegacy {
+		state.OrigSpoofchk = nil
 	}
 	if mode == ModeSwitchdev {
 		if err := c.planSwitchdev(state); err != nil {
@@ -230,6 +272,8 @@ func (c *Configurer) Apply(state *HostState, params *ClaimParams) error {
 		return c.applyLegacy(state, params)
 	case ModeSwitchdev:
 		return c.applySwitchdev(state, params)
+	case ModeInfiniband:
+		return c.applyIbVf(state, params)
 	default:
 		return fmt.Errorf("unknown mode %q", state.Mode)
 	}
@@ -249,14 +293,18 @@ func isInfiniBandClass(class string) bool {
 	return strings.HasPrefix(class, "0x0207") || strings.HasPrefix(class, "0x0c06")
 }
 
-// planPassthrough hands the vfio-pci-bound device through as-is: every
-// network device except Ethernet VFs. Only sysfs is read — no netdev,
-// netlink, or devlink operations — so no netdev is required and InfiniBand
-// devices behave exactly like Ethernet PFs.
+// planPassthrough hands the vfio-pci-bound device through as-is: PFs, and
+// VFs other than Ethernet and InfiniBand ones. Only sysfs is read — no
+// netdev, netlink, or devlink operations — so no netdev is required. A whole
+// InfiniBand PF keeps its hardware GUID: the claim's guid, written for
+// whichever function the allocation picks, is ignored.
 func (c *Configurer) planPassthrough(spec Spec, params *ClaimParams, isVf bool, class string) (*HostState, error) {
 	kind := deviceKind(isVf, class)
-	if set := params.setFields(); len(set) > 0 {
-		return nil, fmt.Errorf("device %s (%s) is handed through without host-side configuration; options %v are only valid for Ethernet SR-IOV VFs", spec.PCIAddress, kind, set)
+	if err := refuseEthernetOptions(spec, params, kind); err != nil {
+		return nil, err
+	}
+	if params.GUID != "" && !isInfiniBandClass(class) {
+		return nil, fmt.Errorf("device %s (%s) takes no guid: it applies to InfiniBand functions only", spec.PCIAddress, kind)
 	}
 	state := &HostState{Mode: ModePassthrough, VfPci: spec.PCIAddress}
 	if isVf {
@@ -268,6 +316,152 @@ func (c *Configurer) planPassthrough(spec Spec, params *ClaimParams, isVf bool, 
 	}
 	klog.V(2).Infof("passthrough device %s (%s)", spec.PCIAddress, kind)
 	return state, nil
+}
+
+// refuseEthernetOptions fails a device without host-side Ethernet VF
+// configuration that the claim gives Ethernet VF options.
+func refuseEthernetOptions(spec Spec, params *ClaimParams, kind string) error {
+	if set := params.ethernetFields(); len(set) > 0 {
+		return fmt.Errorf("device %s (%s) takes no Ethernet VF configuration; options %v are only valid for Ethernet SR-IOV VFs", spec.PCIAddress, kind, set)
+	}
+	return nil
+}
+
+// planIbVf resolves an InfiniBand VF. The driver owns its GUIDs: every
+// prepare sets the claim's GUID as node and port GUID, or else the VF's own,
+// so a VF never carries an earlier claim's GUID. A VF whose own GUIDs or PF
+// netdev are unknown is handed through untouched, and fails a claim GUID.
+func (c *Configurer) planIbVf(spec Spec, params *ClaimParams, prior *HostState) (*HostState, error) {
+	if err := refuseEthernetOptions(spec, params, "InfiniBand VF"); err != nil {
+		return nil, err
+	}
+	pfPci, err := c.sysfs.GetPfPci(spec.PCIAddress)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve PF for VF %s: %w", spec.PCIAddress, err)
+	}
+	passthrough := &HostState{Mode: ModePassthrough, VfPci: spec.PCIAddress, PfPci: pfPci}
+	pfName, err := c.sysfs.GetPfName(pfPci)
+	if err != nil {
+		if params.GUID != "" {
+			return nil, fmt.Errorf("cannot set the GUID of InfiniBand VF %s: PF %s has no netdev: %w", spec.PCIAddress, pfPci, err)
+		}
+		klog.V(2).Infof("passthrough InfiniBand VF %s: PF %s has no netdev", spec.PCIAddress, pfPci)
+		return passthrough, nil
+	}
+	vfIndex, err := c.sysfs.GetVfIndex(pfPci, spec.PCIAddress)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get VF index: %w", err)
+	}
+	node, port := c.ibBaseline(spec.PCIAddress, pfName, vfIndex, prior)
+	if node == "" || port == "" {
+		if params.GUID != "" {
+			return nil, fmt.Errorf("cannot set the GUID of InfiniBand VF %s: its own GUIDs are unknown, so unprepare could not restore them", spec.PCIAddress)
+		}
+		klog.V(2).Infof("passthrough InfiniBand VF %s: its own GUIDs are unknown", spec.PCIAddress)
+		return passthrough, nil
+	}
+	return &HostState{
+		Mode:         ModeInfiniband,
+		VfPci:        spec.PCIAddress,
+		PfPci:        pfPci,
+		PfName:       pfName,
+		VfIndex:      vfIndex,
+		OrigNodeGUID: node,
+		OrigPortGUID: port,
+	}, nil
+}
+
+// ibBaseline returns an InfiniBand VF's own GUIDs: sriov-daemon's record, else
+// the originals an earlier prepare recorded, else what the PF reports now
+// (wrong for a VF a failed restore left with a claim's GUID).
+func (c *Configurer) ibBaseline(vfPci, pfName string, vfIndex int, prior *HostState) (node, port string) {
+	if c.GUIDRecord != nil {
+		if node, port = c.GUIDRecord(vfPci); node != "" && port != "" {
+			return node, port
+		}
+	}
+	if prior != nil && prior.VfPci == vfPci && prior.OrigNodeGUID != "" && prior.OrigPortGUID != "" {
+		return prior.OrigNodeGUID, prior.OrigPortGUID
+	}
+	guids, err := c.netlink.LinkGetVfIbGUIDs(pfName)
+	if err != nil {
+		klog.Warningf("could not read the GUIDs of the VFs of PF %s: %v", pfName, err)
+		return "", ""
+	}
+	g := guids[vfIndex]
+	return guidBytesToString(g.NodeGUID), guidBytesToString(g.PortGUID)
+}
+
+// AppliedIbGUIDs returns the node and port GUID prepare sets on an InfiniBand
+// VF: the claim's, else the VF's own; "" when state is not infiniband mode.
+func AppliedIbGUIDs(state *HostState, params *ClaimParams) (node, port string) {
+	if state.Mode != ModeInfiniband {
+		return "", ""
+	}
+	if params.GUID != "" {
+		return params.GUID, params.GUID
+	}
+	return state.OrigNodeGUID, state.OrigPortGUID
+}
+
+// applyIbVf sets the VF's GUIDs; a failure puts its own back.
+func (c *Configurer) applyIbVf(state *HostState, params *ClaimParams) error {
+	pfLink, err := c.netlink.LinkByName(state.PfName)
+	if err != nil {
+		return fmt.Errorf("failed to get PF link %s: %w", state.PfName, err)
+	}
+	node, port := AppliedIbGUIDs(state, params)
+	if err := c.setVfGUIDs(pfLink, state, node, port); err != nil {
+		if rbErr := c.setVfGUIDs(pfLink, state, state.OrigNodeGUID, state.OrigPortGUID); rbErr != nil {
+			klog.Warningf("could not put back the GUIDs of VF %d on PF %s: %v", state.VfIndex, state.PfName, rbErr)
+		}
+		return err
+	}
+	return nil
+}
+
+// setVfGUIDs sets an InfiniBand VF's node and port GUID via the PF, each
+// setter whether or not the other failed, so a rollback or restore puts back
+// what it can, and reads them back.
+func (c *Configurer) setVfGUIDs(pfLink netlink.Link, state *HostState, node, port string) error {
+	nodeAddr, err := guidAddr(node)
+	if err != nil {
+		return err
+	}
+	portAddr, err := guidAddr(port)
+	if err != nil {
+		return err
+	}
+	klog.V(4).Infof("setting node GUID %s and port GUID %s via PF %s for VF %d", node, port, state.PfName, state.VfIndex)
+	var errs []error
+	if err := c.netlink.LinkSetVfNodeGUID(pfLink, state.VfIndex, nodeAddr); err != nil {
+		errs = append(errs, fmt.Errorf("failed to set the node GUID of VF %d on PF %s: %w", state.VfIndex, state.PfName, err))
+	}
+	if err := c.netlink.LinkSetVfPortGUID(pfLink, state.VfIndex, portAddr); err != nil {
+		errs = append(errs, fmt.Errorf("failed to set the port GUID of VF %d on PF %s: %w", state.VfIndex, state.PfName, err))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	guids, err := c.netlink.LinkGetVfIbGUIDs(state.PfName)
+	if err != nil {
+		return fmt.Errorf("failed to read back the GUIDs of VF %d on PF %s: %w", state.VfIndex, state.PfName, err)
+	}
+	g := guids[state.VfIndex]
+	if gotNode, gotPort := guidBytesToString(g.NodeGUID), guidBytesToString(g.PortGUID); gotNode != node || gotPort != port {
+		return fmt.Errorf("GUIDs of VF %d on PF %s not applied: expected node %s port %s, got node %q port %q",
+			state.VfIndex, state.PfName, node, port, gotNode, gotPort)
+	}
+	return nil
+}
+
+// guidAddr turns a 16-hex-digit GUID into the 8 bytes netlink takes.
+func guidAddr(guid string) (net.HardwareAddr, error) {
+	b, err := hex.DecodeString(guid)
+	if err != nil || len(b) != 8 {
+		return nil, fmt.Errorf("invalid GUID %q", guid)
+	}
+	return net.HardwareAddr(b), nil
 }
 
 // deviceKind describes the allocated device for logs and error messages.
@@ -295,6 +489,10 @@ func (c *Configurer) applyLegacy(state *HostState, params *ClaimParams) error {
 
 	var rollback rollbackStack
 	if err := c.setVfMAC(pfLink, state, params, &rollback); err != nil {
+		rollback.run()
+		return err
+	}
+	if err := c.setVfSpoofchk(pfLink, state, params, &rollback); err != nil {
 		rollback.run()
 		return err
 	}
@@ -341,6 +539,40 @@ func (c *Configurer) setVfMAC(pfLink netlink.Link, state *HostState, params *Cla
 	}
 	if vfInfo.Mac.String() != mac.String() {
 		return fmt.Errorf("admin MAC not applied: expected %s, got %s", mac, vfInfo.Mac)
+	}
+	return nil
+}
+
+// setVfSpoofchk turns spoof checking on for a VF given a MAC, so the VF
+// sends under that source MAC only, and otherwise back to the VF's original,
+// whatever an earlier claim set. A PF that does not report it is left alone.
+func (c *Configurer) setVfSpoofchk(pfLink netlink.Link, state *HostState, params *ClaimParams, rollback *rollbackStack) error {
+	if state.OrigSpoofchk == nil {
+		return nil
+	}
+	// Registered first, so a failed set still ends at the original.
+	rollback.push(func() { _ = c.restoreVfSpoofchk(pfLink, state) })
+	return c.vfSpoofchk(pfLink, state, *state.OrigSpoofchk || params.MAC != "")
+}
+
+// restoreVfSpoofchk puts the VF's original spoof checking back.
+func (c *Configurer) restoreVfSpoofchk(pfLink netlink.Link, state *HostState) error {
+	if state.OrigSpoofchk == nil {
+		return nil
+	}
+	return c.vfSpoofchk(pfLink, state, *state.OrigSpoofchk)
+}
+
+// vfSpoofchk sets a VF's spoof checking via the PF; a PF driver without the
+// setting (EOPNOTSUPP) only logs.
+func (c *Configurer) vfSpoofchk(pfLink netlink.Link, state *HostState, on bool) error {
+	err := c.netlink.LinkSetVfSpoofchk(pfLink, state.VfIndex, on)
+	if errors.Is(err, unix.EOPNOTSUPP) {
+		klog.Warningf("PF %s cannot set the spoof checking of VF %d: %v", state.PfName, state.VfIndex, err)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to set the spoof checking of VF %d on PF %s to %v: %w", state.VfIndex, state.PfName, on, err)
 	}
 	return nil
 }
@@ -744,6 +976,8 @@ func (c *Configurer) Restore(state *HostState) []error {
 		return c.restoreLegacy(state)
 	case ModeSwitchdev:
 		return c.restoreSwitchdev(state)
+	case ModeInfiniband:
+		return c.restoreIbVf(state)
 	default:
 		return []error{fmt.Errorf("unknown recorded mode %q, skipping netlink cleanup", state.Mode)}
 	}
@@ -763,6 +997,10 @@ func (c *Configurer) restoreLegacy(state *HostState) []error {
 		return []error{fmt.Errorf("failed to get PF link %s: %w", state.PfName, err)}
 	}
 
+	// Before the MAC: mlx5 warns of an invalid MAC under spoof checking.
+	if err := c.restoreVfSpoofchk(pfLink, state); err != nil {
+		errs = append(errs, fmt.Errorf("restore spoof checking: %w", err))
+	}
 	if err := c.netlink.LinkSetVfHardwareAddr(pfLink, state.VfIndex, origMAC(state)); err != nil {
 		errs = append(errs, fmt.Errorf("restore MAC: %w", err))
 	}
@@ -776,6 +1014,21 @@ func (c *Configurer) restoreLegacy(state *HostState) []error {
 		errs = append(errs, err)
 	}
 	return errs
+}
+
+// restoreIbVf puts an InfiniBand VF's own GUIDs back.
+func (c *Configurer) restoreIbVf(state *HostState) []error {
+	if state.PfName == "" {
+		return []error{fmt.Errorf("recorded state has no PF name, cannot reset the GUIDs of VF %d", state.VfIndex)}
+	}
+	pfLink, err := c.netlink.LinkByName(state.PfName)
+	if err != nil {
+		return []error{fmt.Errorf("failed to get PF link %s: %w", state.PfName, err)}
+	}
+	if err := c.setVfGUIDs(pfLink, state, state.OrigNodeGUID, state.OrigPortGUID); err != nil {
+		return []error{fmt.Errorf("restore GUIDs: %w", err)}
+	}
+	return nil
 }
 
 // restoreSwitchdev cleans up switchdev mode: VF settings, VLAN, representor.

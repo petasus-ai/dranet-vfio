@@ -231,6 +231,47 @@ func TestBuildDevicesUplinkLinkSpeed(t *testing.T) {
 	}
 }
 
+// Ethernet VFs publish the MTU of the link their frames leave through: the
+// PF, or the bond it is enslaved to, bridged or not.
+func TestBuildDevicesUplinkMtu(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		links func(*fakeNetlink)
+		want  int64
+	}{
+		{"bond", func(nl *fakeNetlink) {
+			nl.addLink("enp8s0f0np0", "device", 1, 2, 1500)
+			nl.addLink("bond0", "bond", 2, 3, 9000)
+			nl.addLink("br0", "bridge", 3, 0, 9000)
+		}, 9000},
+		{"PF without a bridge", func(nl *fakeNetlink) { nl.addLink("enp8s0f0np0", "device", 1, 0, 4200) }, 4200},
+		{"PF in a bridge", func(nl *fakeNetlink) {
+			nl.addLink("enp8s0f0np0", "device", 1, 3, 1500)
+			nl.addLink("br0", "bridge", 3, 0, 9000)
+		}, 1500},
+		{"unknown", func(*fakeNetlink) {}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nlops := newFakeNetlink()
+			tc.links(nlops)
+			devices, _ := New("node-1", WithSysfs(inventoryFixture(t).ops()), WithNetlink(nlops)).buildDevices()
+			for _, dev := range devices {
+				got, ok := dev.Attributes[AttrDomain+"/uplinkMtu"]
+				switch {
+				case dev.Name != "pci-0000-08-00-2" && dev.Name != "pci-0000-08-00-3":
+					if ok {
+						t.Fatalf("%s: uplinkMtu %d, want none", dev.Name, *got.IntValue)
+					}
+				case tc.want == 0 && ok:
+					t.Fatalf("%s: uplinkMtu = %d, want none", dev.Name, *got.IntValue)
+				case tc.want != 0 && (!ok || *got.IntValue != tc.want):
+					t.Fatalf("%s: uplinkMtu = %v, want %d", dev.Name, got.IntValue, tc.want)
+				}
+			}
+		})
+	}
+}
+
 // TestBuildDevicesUplinkVlans: ethernet VFs publish their PF uplink's VLAN
 // snapshot; InfiniBand and whole-PF devices publish none.
 func TestBuildDevicesUplinkVlans(t *testing.T) {
@@ -473,6 +514,13 @@ func TestBuildDevices_InfinibandGUIDs(t *testing.T) {
 	}
 	if specs["pci-0000-18-00-0"].NodeGUID != "3825f30300928354" {
 		t.Errorf("spec NodeGUID = %q", specs["pci-0000-18-00-0"].NodeGUID)
+	}
+	// Prepare takes a VF's own GUIDs from the record.
+	if node, port := inv.RecordedIbGUIDs("0000:0c:00.3"); node != "3a25f30200928354" || port != "3a25f30200928354" {
+		t.Errorf("RecordedIbGUIDs = %q %q", node, port)
+	}
+	if node, port := inv.RecordedIbGUIDs("0000:0c:00.2"); node != "" || port != "" {
+		t.Errorf("RecordedIbGUIDs of an unrecorded VF = %q %q", node, port)
 	}
 
 	// A record written later is picked up on the next pass (mtime change).

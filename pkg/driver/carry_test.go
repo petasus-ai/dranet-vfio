@@ -41,6 +41,7 @@ import (
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
 	drapbv1beta1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
+	"k8s.io/utils/ptr"
 	"k8s.io/utils/set"
 	"sigs.k8s.io/dranet/pkg/vfio"
 	"sigs.k8s.io/dranet/pkg/vfio/cdi"
@@ -79,6 +80,10 @@ func fullCarryDeviceConfig() CarryDeviceConfig {
 			VfIndex: 2,
 			Vlan:    3001,
 			OrigMAC: "02:00:00:00:00:03",
+			// Known false: stored, not left out.
+			OrigSpoofchk: ptr.To(false),
+			OrigNodeGUID: "0a00000100000001",
+			OrigPortGUID: "0a00000100000002",
 		},
 		VfioDevices: []LinuxDevice{{
 			Path:     "/dev/vfio/12",
@@ -191,6 +196,38 @@ func TestUnprepareRestoresOnlyTheLastOwner(t *testing.T) {
 	}
 	if _, ok := np.podConfigStore.GetDeviceConfig("new-pod", "pci-0000-01-08-2"); ok {
 		t.Fatal("the claim's entry is still stored after it was let go")
+	}
+}
+
+// Unprepare of an InfiniBand VF has the inventory republish its GUIDs, the
+// restore failed or not.
+func TestUnprepareRepublishesRestoredGUIDs(t *testing.T) {
+	inventory := newFakeInventoryDB()
+	np := &NetworkDriver{
+		podConfigStore: mustNewPodConfigStore(),
+		netdb:          inventory,
+		carryState: carryState{
+			vfioConfigurer:     vfio.NewConfigurer(nil, nil, ""),
+			vfioCDI:            &cdi.Writer{DriverName: "vfio.petasus.io", SpecDir: t.TempDir()},
+			vfioRestoreRetried: set.New[types.UID](),
+		},
+	}
+	// Without a PF name the restore fails before it reaches the host.
+	if err := np.podConfigStore.SetDeviceConfig("pod-a", "pci-0000-0c-00-2", DeviceConfig{
+		Claim: types.NamespacedName{Namespace: "ns", Name: "vm-ib"},
+		CarryDeviceConfig: CarryDeviceConfig{
+			VfioPCIAddress: "0000:0c:00.2",
+			VfioState:      &vfio.HostState{Mode: vfio.ModeInfiniband, VfPci: "0000:0c:00.2", OrigNodeGUID: "0a00000100000001", OrigPortGUID: "0a00000100000002"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claim := kubeletplugin.NamespacedObject{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "vm-ib"}, UID: "ib-uid"}
+	if err := np.unprepareResourceClaim(context.Background(), claim); err == nil {
+		t.Fatal("first unprepare with a failed restore succeeded")
+	}
+	if got := inventory.rescanCalls.Load(); got != 1 {
+		t.Fatalf("rescans = %d, want 1", got)
 	}
 }
 
@@ -465,6 +502,9 @@ func TestInitCarryRegistersTheVfioTelemetry(t *testing.T) {
 	np.initCarry()
 	if np.vfioTelemetry == nil {
 		t.Fatal("no telemetry for a vfio inventory")
+	}
+	if np.vfioConfigurer.GUIDRecord == nil {
+		t.Error("the configurer does not read the inventory's GUID record")
 	}
 	if !prometheus.Unregister(np.vfioTelemetry) {
 		t.Error("the telemetry is not registered with the default registry")

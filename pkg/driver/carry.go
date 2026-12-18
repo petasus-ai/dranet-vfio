@@ -108,6 +108,9 @@ func (np *NetworkDriver) initCarry() {
 		np.vfLockDir = "/var/run/dranet-vfio"
 	}
 	np.vfioConfigurer = vfio.NewConfigurer(vfio.NewSysfs(), vfio.NewNetlink(), np.vfLockDir)
+	if record, ok := np.netdb.(vfioGUIDRecord); ok {
+		np.vfioConfigurer.GUIDRecord = record.RecordedIbGUIDs
+	}
 	np.vfioCDI = &cdi.Writer{DriverName: np.driverName, SpecDir: np.cdiDir}
 	np.vfioRestoreRetried = set.New[types.UID]()
 	if lister, ok := np.netdb.(vfioSpecLister); ok {
@@ -293,6 +296,7 @@ func (np *NetworkDriver) finishCarryClaim(claim *resourceapi.ResourceClaim, carr
 // a broken VF never blocks the pod's teardown.
 func (np *NetworkDriver) unprepareCarryClaim(claim kubeletplugin.NamespacedObject) error {
 	var errs []error
+	guidsRestored := false
 	for _, podUID := range np.podConfigStore.ListPods() {
 		podCfg, _ := np.podConfigStore.GetPodConfig(podUID)
 		for deviceName, cfg := range podCfg.DeviceConfigs {
@@ -306,7 +310,12 @@ func (np *NetworkDriver) unprepareCarryClaim(claim kubeletplugin.NamespacedObjec
 			for _, err := range np.vfioConfigurer.Restore(cfg.VfioState) {
 				errs = append(errs, fmt.Errorf("device %s: %w", deviceName, err))
 			}
+			guidsRestored = guidsRestored || cfg.VfioState.Mode == vfio.ModeInfiniband
 		}
+	}
+	// The inventory republishes the GUIDs the VFs carry now.
+	if guidsRestored {
+		np.netdb.RequestRescan()
 	}
 	if len(errs) > 0 {
 		err := fmt.Errorf("failed to restore the host state of claim %v: %w", claim.NamespacedName, errors.Join(errs...))

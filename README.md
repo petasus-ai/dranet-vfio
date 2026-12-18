@@ -24,7 +24,8 @@ Driver name: `vfio.petasus.io`.
   can select a parent PF per node — CEL sees device attributes only)
   (plus, on InfiniBand functions, the fabric identity `nodeGUID`/`portGUID`
   as 16 hex digits — a VF's from the administrative GUIDs its PF netdev
-  reports over rtnetlink, a whole PF's from sriov-daemon's record
+  reports over rtnetlink, which are the claim's GUID while one is prepared,
+  a whole PF's from sriov-daemon's record
   `/var/lib/petasus/ib-guids.json` (`--ib-guid-file`, mounted read-only),
   which also backs a VF whose PF reports zeros, and, on a whole PF, the
   record's `ibdev` as `rdmaDevice` — the RDMA device name the PF exposed
@@ -37,6 +38,9 @@ Driver name: `vfio.petasus.io`.
   plus, where the PF is a bond member (VF-LAG), `uplinkLinkSpeedMbps`: the
   bond's sysfs `speed`, the sum of its active members (a single flow still
   takes one member);
+  plus, on Ethernet VFs whose PF keeps a netdev, `uplinkMtu`: the MTU of the
+  link the VFs' frames leave through (the PF, or its bond), which caps
+  theirs;
   plus the uplink VLAN snapshot on Ethernet VFs whose PF keeps a netdev:
   `uplink,bridge,vlanFiltering,uplinkVlans,untaggedVlan`, and
   `uplinkVlansExact` — a comma-padded full VID enumeration for CEL
@@ -53,14 +57,26 @@ Driver name: `vfio.petasus.io`.
   VF settings on the host — the behavior of the sriov-vfio CNI, absorbed:
 
   - **Ethernet VF, legacy eswitch:** MAC (with read-back verification) and
-    VLAN via the PF; link state auto.
+    VLAN via the PF; spoof checking on for a VF given a MAC, so it sends
+    under that source MAC only (the VF's original otherwise, untouched where
+    the PF does not report it); link state auto.
   - **Ethernet VF, switchdev eswitch:** the VF representor is attached to
     the bridge over the uplink (PF or its bond), with MTU inheritance,
     access-VLAN programming validated against the uplink's bridge-port
     membership (the representor keeps no other VLAN, or prepare fails), and
     per-bridge flock serialization.
-  - **Everything else** (Ethernet PF, InfiniBand PF/VF): pure passthrough,
-    no host configuration; any VF option in the claim fails prepare.
+  - **InfiniBand VF:** node and port GUID via the PF, both the claim's
+    `guid` or else the VF's own (sriov-daemon's record, else the originals
+    an earlier prepare stored, else what the PF reports), with read-back
+    verification; the inventory republishes them at once. A VF whose own
+    GUIDs or PF netdev are unknown is passed through untouched and fails a
+    claim `guid`.
+  - **Everything else** (Ethernet PF, InfiniBand PF): pure passthrough, no
+    host configuration; a whole InfiniBand PF keeps its hardware GUID and
+    ignores `guid`.
+
+  An Ethernet VF option on any other function, or `guid` on an Ethernet
+  function, fails prepare.
 
   Original VF settings are captured first and restored on
   `NodeUnprepareResources`, surviving driver restarts (bbolt, `--db-path`).
@@ -79,7 +95,8 @@ Driver name: `vfio.petasus.io`.
   already prepared on the node (a replacement launcher while the old sandbox
   still exists).
 
-- VF settings arrive per claim via the opaque device config:
+- VF settings arrive per claim via the opaque device config, for an
+  Ethernet VF:
 
   ```yaml
   config:
@@ -87,12 +104,24 @@ Driver name: `vfio.petasus.io`.
       opaque:
         driver: vfio.petasus.io
         parameters:
-          mac: "02:00:00:aa:bb:cc"   # omitted for InfiniBand
+          mac: "02:00:00:aa:bb:cc"
           vlan: 1234                 # network segment ID; 0/omitted = untagged
-          maxTxRate: 1000            # VF transmit cap, Mbit/s, as the PF rounds it; 0/omitted = uncapped
+          maxTxRate: 1000            # transmit cap, Mbit/s, as the PF rounds it; 0/omitted = uncapped
   ```
 
-  Any other key fails prepare.
+  and for an InfiniBand VF:
+
+  ```yaml
+  config:
+    - requests: ["ib"]
+      opaque:
+        driver: vfio.petasus.io
+        parameters:
+          guid: "02aa00000000beef"   # node and port GUID, 16 lowercase hex digits
+  ```
+
+  Any other key fails prepare, and so does a `guid` that applies to more
+  than one device of the claim.
 
 - The metrics endpoint (`--bind-address`, `:9178`) also serves the host's
   view of the published VFs and their PF netdevs, read at scrape time:

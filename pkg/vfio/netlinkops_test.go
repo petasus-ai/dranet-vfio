@@ -23,6 +23,7 @@ import (
 
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
+	"k8s.io/utils/ptr"
 )
 
 // vfInfoEntry builds one IFLA_VF_INFO as rtnl_fill_vfinfo does, the VF
@@ -107,5 +108,43 @@ func TestParseVfStats(t *testing.T) {
 
 	if _, err := parseVfStats(msg[:unix.SizeofIfInfomsg-1]); err == nil {
 		t.Error("a short message parsed")
+	}
+}
+
+// Spoof checking is known only from an IFLA_VF_SPOOFCHK of the entry's own
+// VF holding 0 or 1; the kernel's -1 means the driver does not say.
+func TestParseVfStatsSpoofchk(t *testing.T) {
+	entry := func(vf uint32, spoofchk []byte) *nl.RtAttr {
+		e := vfInfoEntry(vf, vf, 0, nil)
+		if spoofchk != nil {
+			e.AddRtAttr(nl.IFLA_VF_SPOOFCHK, spoofchk)
+		}
+		return e
+	}
+	setting := func(vf, value uint32) []byte {
+		sc := nl.VfSpoofchk{Vf: vf, Setting: value}
+		return sc.Serialize()
+	}
+	msg := linkMessage(6, unix.IFF_UP,
+		entry(0, setting(0, 1)),
+		entry(1, setting(1, 0)),
+		entry(2, setting(2, 0xffffffff)),
+		entry(3, setting(9, 1)),
+		entry(4, setting(4, 1)[:4]),
+		entry(5, nil),
+	)
+	got, err := parseVfStats(msg)
+	if err != nil {
+		t.Fatalf("parseVfStats: %v", err)
+	}
+	want := map[int]*bool{0: ptr.To(true), 1: ptr.To(false)}
+	for vf := 0; vf <= 5; vf++ {
+		st, ok := got.VFs[vf]
+		if !ok {
+			t.Fatalf("VF %d missing", vf)
+		}
+		if !reflect.DeepEqual(st.Spoofchk, want[vf]) {
+			t.Errorf("VF %d spoof checking = %v, want %v", vf, st.Spoofchk, want[vf])
+		}
 	}
 }

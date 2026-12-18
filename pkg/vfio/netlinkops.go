@@ -24,6 +24,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/dranet/internal/nlwrap"
 )
 
@@ -43,6 +44,11 @@ type NetlinkOps interface {
 	LinkSetVfVlan(link netlink.Link, vf int, vlan int) error
 	LinkSetVfState(link netlink.Link, vf int, state uint32) error
 	LinkSetVfRate(link netlink.Link, vf, minRate, maxRate int) error
+	LinkSetVfSpoofchk(link netlink.Link, vf int, check bool) error
+	// LinkSetVfNodeGUID and LinkSetVfPortGUID set an InfiniBand VF's
+	// administrative GUIDs (8 bytes, big-endian).
+	LinkSetVfNodeGUID(link netlink.Link, vf int, guid net.HardwareAddr) error
+	LinkSetVfPortGUID(link netlink.Link, vf int, guid net.HardwareAddr) error
 
 	// Bridge VLAN operations
 	BridgeVlanAdd(link netlink.Link, vid uint16, pvid, untagged, self, master bool) error
@@ -87,6 +93,7 @@ type VfStats struct {
 	Mac       net.HardwareAddr
 	Vlan      int
 	LinkState uint32
+	Spoofchk  *bool // nil when the PF driver does not report it
 }
 
 // VfIbGUID is one VF's administrative InfiniBand GUIDs as the PF reports them
@@ -101,8 +108,9 @@ type VfInfo struct {
 	Mac       net.HardwareAddr
 	Vlan      int
 	LinkState uint32
-	MinTxRate int // Mbit/s, 0 = none
-	MaxTxRate int // Mbit/s, 0 = none
+	MinTxRate int   // Mbit/s, 0 = none
+	MaxTxRate int   // Mbit/s, 0 = none
+	Spoofchk  *bool // nil when the PF driver does not report it
 }
 
 // NewNetlink returns the real netlink implementation.
@@ -136,6 +144,18 @@ func (o *realNetlink) LinkSetVfState(link netlink.Link, vf int, state uint32) er
 
 func (o *realNetlink) LinkSetVfRate(link netlink.Link, vf, minRate, maxRate int) error {
 	return netlink.LinkSetVfRate(link, vf, minRate, maxRate)
+}
+
+func (o *realNetlink) LinkSetVfSpoofchk(link netlink.Link, vf int, check bool) error {
+	return netlink.LinkSetVfSpoofchk(link, vf, check)
+}
+
+func (o *realNetlink) LinkSetVfNodeGUID(link netlink.Link, vf int, guid net.HardwareAddr) error {
+	return netlink.LinkSetVfNodeGUID(link, vf, guid)
+}
+
+func (o *realNetlink) LinkSetVfPortGUID(link netlink.Link, vf int, guid net.HardwareAddr) error {
+	return netlink.LinkSetVfPortGUID(link, vf, guid)
 }
 
 func (o *realNetlink) BridgeVlanAdd(link netlink.Link, vid uint16, pvid, untagged, self, master bool) error {
@@ -181,6 +201,7 @@ func (o *realNetlink) LinkGetVfInfo(pfName string, vf int) (*VfInfo, error) {
 		LinkState: st.LinkState,
 		MinTxRate: int(st.MinTxRate),
 		MaxTxRate: int(st.MaxTxRate),
+		Spoofchk:  st.Spoofchk,
 	}, nil
 }
 
@@ -256,7 +277,9 @@ func (o *realNetlink) LinkGetVfStats(pfName string) (*PfVfStats, error) {
 
 // parseVfStats decodes an RTM_NEWLINK message. Each VF is keyed by the vf
 // field of its IFLA_VF_MAC; an entry whose IFLA_VF_RATE names another VF,
-// or a VF number seen twice, counts as missing.
+// or a VF number seen twice, counts as missing. Spoof checking is unknown
+// when its IFLA_VF_SPOOFCHK names another VF or holds the kernel's -1 for a
+// driver that does not report it.
 func parseVfStats(msg []byte) (*PfVfStats, error) {
 	if len(msg) < unix.SizeofIfInfomsg {
 		return nil, fmt.Errorf("short link message (%d bytes)", len(msg))
@@ -287,7 +310,7 @@ func parseVfStats(msg []byte) (*PfVfStats, error) {
 				if err != nil {
 					return nil, err
 				}
-				vf, rateVf := -1, -1
+				vf, rateVf, spoofchkVf := -1, -1, -1
 				var st VfStats
 				for _, f := range fields {
 					switch f.Attr.Type {
@@ -312,6 +335,14 @@ func parseVfStats(msg []byte) (*PfVfStats, error) {
 							st.MinTxRate = native.Uint32(f.Value[4:8])
 							st.MaxTxRate = native.Uint32(f.Value[8:12])
 						}
+					case nl.IFLA_VF_SPOOFCHK:
+						if len(f.Value) >= nl.SizeofVfSpoofchk {
+							sc := nl.DeserializeVfSpoofchk(f.Value)
+							spoofchkVf = int(sc.Vf)
+							if sc.Setting <= 1 {
+								st.Spoofchk = ptr.To(sc.Setting == 1)
+							}
+						}
 					case nl.IFLA_VF_STATS:
 						if err := parseVfCounters(f.Value, &st); err != nil {
 							return nil, err
@@ -320,6 +351,9 @@ func parseVfStats(msg []byte) (*PfVfStats, error) {
 				}
 				if vf < 0 || (rateVf >= 0 && rateVf != vf) {
 					continue
+				}
+				if spoofchkVf != vf {
+					st.Spoofchk = nil
 				}
 				if _, seen := out.VFs[vf]; seen || duplicate[vf] {
 					duplicate[vf] = true
