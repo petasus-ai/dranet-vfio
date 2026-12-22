@@ -134,8 +134,8 @@ Driver name: `vfio.petasus.io`.
   prepared on the VF (`claim_uid`, `claim_namespace`, `claim_name`) and
   `since`, the unix second its counters count from: a successful prepare,
   the driver's first reading, or a counter reset starts a new one. Counters
-  are exported for `mlx5_core` PFs only (rtnetlink reports zeros for a driver
-  that fills none).
+  are exported for `mlx5_core`, `i40e` and `ice` PFs only (rtnetlink reports
+  zeros for a driver that fills none).
 
 KubeVirt consumes the device with `interfaces[].sriov: {}` and
 `spec.networks[].resourceClaim` (`NetworkDevicesWithDRA` feature gate); the
