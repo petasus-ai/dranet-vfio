@@ -41,7 +41,7 @@ type NetlinkOps interface {
 
 	// VF operations via PF
 	LinkSetVfHardwareAddr(link netlink.Link, vf int, addr net.HardwareAddr) error
-	LinkSetVfVlan(link netlink.Link, vf int, vlan int) error
+	LinkSetVfVlan(link netlink.Link, vf, vlan, qos int) error
 	LinkSetVfState(link netlink.Link, vf int, state uint32) error
 	LinkSetVfRate(link netlink.Link, vf, minRate, maxRate int) error
 	LinkSetVfSpoofchk(link netlink.Link, vf int, check bool) error
@@ -92,6 +92,7 @@ type VfStats struct {
 	MaxTxRate uint32 // Mbit/s, 0 = none
 	Mac       net.HardwareAddr
 	Vlan      int
+	VlanQos   int // 802.1p priority of Vlan
 	LinkState uint32
 	Spoofchk  *bool // nil when the PF driver does not report it
 }
@@ -107,6 +108,7 @@ type VfIbGUID struct {
 type VfInfo struct {
 	Mac       net.HardwareAddr
 	Vlan      int
+	VlanQos   int // 802.1p priority of Vlan
 	LinkState uint32
 	MinTxRate int   // Mbit/s, 0 = none
 	MaxTxRate int   // Mbit/s, 0 = none
@@ -134,8 +136,8 @@ func (o *realNetlink) LinkSetVfHardwareAddr(link netlink.Link, vf int, addr net.
 	return netlink.LinkSetVfHardwareAddr(link, vf, addr)
 }
 
-func (o *realNetlink) LinkSetVfVlan(link netlink.Link, vf, vlan int) error {
-	return netlink.LinkSetVfVlan(link, vf, vlan)
+func (o *realNetlink) LinkSetVfVlan(link netlink.Link, vf, vlan, qos int) error {
+	return netlink.LinkSetVfVlanQos(link, vf, vlan, qos)
 }
 
 func (o *realNetlink) LinkSetVfState(link netlink.Link, vf int, state uint32) error {
@@ -198,6 +200,7 @@ func (o *realNetlink) LinkGetVfInfo(pfName string, vf int) (*VfInfo, error) {
 	return &VfInfo{
 		Mac:       st.Mac,
 		Vlan:      st.Vlan,
+		VlanQos:   st.VlanQos,
 		LinkState: st.LinkState,
 		MinTxRate: int(st.MinTxRate),
 		MaxTxRate: int(st.MaxTxRate),
@@ -322,7 +325,8 @@ func parseVfStats(msg []byte) (*PfVfStats, error) {
 						}
 					case nl.IFLA_VF_VLAN:
 						if len(f.Value) >= nl.SizeofVfVlan {
-							st.Vlan = int(nl.DeserializeVfVlan(f.Value).Vlan)
+							vlan := nl.DeserializeVfVlan(f.Value)
+							st.Vlan, st.VlanQos = int(vlan.Vlan), int(vlan.Qos)
 						}
 					case nl.IFLA_VF_LINK_STATE:
 						if len(f.Value) >= nl.SizeofVfLinkState {

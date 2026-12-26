@@ -82,6 +82,7 @@ func fullCarryDeviceConfig() CarryDeviceConfig {
 			OrigMAC: "02:00:00:00:00:03",
 			// Known false: stored, not left out.
 			OrigSpoofchk: ptr.To(false),
+			OrigVlanQos:  3,
 			OrigNodeGUID: "0a00000100000001",
 			OrigPortGUID: "0a00000100000002",
 		},

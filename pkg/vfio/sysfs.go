@@ -178,8 +178,9 @@ func (o *realSysfs) GetPfPci(vfPci string) (string, error) {
 // In switchdev mode the PF's PCI device owns several netdevs: its own
 // uplink netdev plus one representor per VF, per SF and — on a DPU — per
 // host PF. The uplink is the one whose phys_port_name has the PHYSICAL
-// flavour ("p0"); rejecting only VF representors is not enough, because an
-// SF or host-PF representor would then be mistaken for the PF.
+// flavour ("p0"), or with none a local PCI_PF one ("pf0"); rejecting only VF
+// representors is not enough, because an SF or host-PF representor would
+// then be mistaken for the PF.
 func (o *realSysfs) GetPfName(pfPci string) (string, error) {
 	netDir := filepath.Join(o.basePath, "bus/pci/devices", pfPci, "net")
 	entries, err := os.ReadDir(netDir)
@@ -187,9 +188,12 @@ func (o *realSysfs) GetPfName(pfPci string) (string, error) {
 		return "", fmt.Errorf("failed to read net dir for PF %s: %w", pfPci, err)
 	}
 
-	var fallback string
+	var fallback, pciPF string
 	for _, e := range entries {
 		portName := o.readFileContent(filepath.Join(netDir, e.Name(), "phys_port_name"))
+		if m := pfPortNameRegex.FindStringSubmatch(portName); m != nil && m[1] == "" && pciPF == "" {
+			pciPF = e.Name()
+		}
 		switch {
 		case uplinkPortNameRegex.MatchString(portName):
 			return e.Name(), nil
@@ -206,6 +210,9 @@ func (o *realSysfs) GetPfName(pfPci string) (string, error) {
 				fallback = e.Name()
 			}
 		}
+	}
+	if fallback == "" {
+		fallback = pciPF
 	}
 	if fallback != "" {
 		return fallback, nil

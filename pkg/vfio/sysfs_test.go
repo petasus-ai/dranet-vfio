@@ -189,6 +189,21 @@ func TestGetPfName(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "uplink with the PCI PF flavour",
+			netdevs: map[string]string{"enp8s0f0": "pf0", "enp8s0f0r0": "pf0vf0", "enp8s0f0sf": "pf0sf0", "enp8s0f0hpf": "c1pf0"},
+			want:    "enp8s0f0",
+		},
+		{
+			name:    "a physical port comes before the PCI PF flavour",
+			netdevs: map[string]string{"a-pf0": "pf0", "enp8s0f0np0": "p0"},
+			want:    "enp8s0f0np0",
+		},
+		{
+			name:    "another controller's PF is not the uplink",
+			netdevs: map[string]string{"enp8s0f0hpf": "c1pf0"},
+			wantErr: true,
+		},
+		{
 			name:    "no netdev",
 			netdevs: map[string]string{},
 			wantErr: true,

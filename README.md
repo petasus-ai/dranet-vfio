@@ -128,8 +128,8 @@ Driver name: `vfio.petasus.io`.
   `dranet_vfio_pf_*` (rtnetlink read status, ethtool link state, speed,
   supported/advertised maximum, and `dranet_vfio_pf_link_info{duplex,autoneg,eswitch_mode,driver}`)
   and, per VF, its PF's VF counters (`dranet_vfio_vf_{rx,tx}_{bytes,packets}_total`,
-  `dranet_vfio_vf_rx_{multicast,broadcast}_total`, drops in eswitch legacy
-  mode only), `dranet_vfio_vf_max_tx_rate_mbps` and
+  `dranet_vfio_vf_rx_{multicast,broadcast}_total`, drops of `mlx5_core` in
+  eswitch legacy mode only), `dranet_vfio_vf_max_tx_rate_mbps` and
   `dranet_vfio_vf_stats_info{counters,drops}`. VF series carry the claim
   prepared on the VF (`claim_uid`, `claim_namespace`, `claim_name`) and
   `since`, the unix second its counters count from: a successful prepare,

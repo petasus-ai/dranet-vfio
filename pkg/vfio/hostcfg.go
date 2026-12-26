@@ -79,6 +79,7 @@ type HostState struct {
 	// a pod's lifetime.
 	OrigMAC       string `json:"origMac"`
 	OrigVlan      int    `json:"origVlan"`
+	OrigVlanQos   int    `json:"origVlanQos,omitempty"`
 	OrigLinkState uint32 `json:"origLinkState,omitempty"`
 
 	// OrigSpoofchk is the VF's spoof checking (legacy only); nil when the PF
@@ -229,6 +230,7 @@ func (c *Configurer) planVf(spec Spec, params *ClaimParams, prior *HostState) (*
 	if reused {
 		state.OrigMAC = prior.OrigMAC
 		state.OrigVlan = prior.OrigVlan
+		state.OrigVlanQos = prior.OrigVlanQos
 		state.OrigLinkState = prior.OrigLinkState
 		state.OrigRepMTU = prior.OrigRepMTU
 		state.OrigSpoofchk = prior.OrigSpoofchk
@@ -239,6 +241,7 @@ func (c *Configurer) planVf(spec Spec, params *ClaimParams, prior *HostState) (*
 		}
 		state.OrigMAC = vfInfo.Mac.String()
 		state.OrigVlan = vfInfo.Vlan
+		state.OrigVlanQos = vfInfo.VlanQos
 		state.OrigLinkState = vfInfo.LinkState
 		state.OrigSpoofchk = vfInfo.Spoofchk
 	}
@@ -498,12 +501,12 @@ func (c *Configurer) applyLegacy(state *HostState, params *ClaimParams) error {
 	}
 
 	// VLAN: always set, 0 when omitted.
-	if err := c.netlink.LinkSetVfVlan(pfLink, state.VfIndex, state.Vlan); err != nil {
+	if err := c.netlink.LinkSetVfVlan(pfLink, state.VfIndex, state.Vlan, 0); err != nil {
 		rollback.run()
 		return fmt.Errorf("failed to set VLAN: %w", err)
 	}
 	rollback.push(func() {
-		_ = c.netlink.LinkSetVfVlan(pfLink, state.VfIndex, state.OrigVlan)
+		_ = c.netlink.LinkSetVfVlan(pfLink, state.VfIndex, state.OrigVlan, state.OrigVlanQos)
 	})
 
 	if err := c.setVfRate(pfLink, state, params, &rollback); err != nil {
@@ -1004,10 +1007,11 @@ func (c *Configurer) restoreLegacy(state *HostState) []error {
 	if err := c.netlink.LinkSetVfHardwareAddr(pfLink, state.VfIndex, origMAC(state)); err != nil {
 		errs = append(errs, fmt.Errorf("restore MAC: %w", err))
 	}
-	if err := c.netlink.LinkSetVfVlan(pfLink, state.VfIndex, state.OrigVlan); err != nil {
+	if err := c.netlink.LinkSetVfVlan(pfLink, state.VfIndex, state.OrigVlan, state.OrigVlanQos); err != nil {
 		errs = append(errs, fmt.Errorf("restore VLAN: %w", err))
 	}
-	if err := c.netlink.LinkSetVfState(pfLink, state.VfIndex, state.OrigLinkState); err != nil {
+	// A driver without the setting left it as it was at prepare time too.
+	if err := c.netlink.LinkSetVfState(pfLink, state.VfIndex, state.OrigLinkState); err != nil && !errors.Is(err, unix.EOPNOTSUPP) {
 		errs = append(errs, fmt.Errorf("restore link state: %w", err))
 	}
 	if err := c.clearVfRate(pfLink, state); err != nil {
@@ -1158,9 +1162,14 @@ func (c *Configurer) detectBridge(uplink string) (string, error) {
 	return detectBridge(c.netlink, uplink)
 }
 
-// getEswitchMode queries devlink for the PF's eswitch mode.
+// getEswitchMode queries devlink for the PF's eswitch mode. A PF driver
+// without devlink (ENODEV: igb, and ixgbe on some kernels) has legacy VFs, as
+// has every PF of a kernel without it (ENOENT: no such netlink family).
 func (c *Configurer) getEswitchMode(pfPci string) (Mode, error) {
 	mode, err := c.netlink.DevLinkGetEswitchMode(pfPci)
+	if errors.Is(err, unix.ENODEV) || errors.Is(err, unix.ENOENT) {
+		return ModeLegacy, nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("devlink eswitch query for %s: %w", pfPci, err)
 	}

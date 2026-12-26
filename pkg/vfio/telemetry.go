@@ -30,9 +30,11 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// mlx5Driver is the one PF driver with an eswitch mode (devlink); every other
-// driver's VFs are legacy.
 const mlx5Driver = "mlx5_core"
+
+// eswitchDrivers can run in switchdev mode (devlink), so no answer is an
+// unknown mode; the VFs of any other driver that states none are legacy.
+var eswitchDrivers = map[string]bool{mlx5Driver: true, "ice": true, "bnxt_en": true, "nfp": true}
 
 // vfCounterDrivers fill IFLA_VF_STATS (ndo_get_vf_stats) on every supported
 // kernel; rtnetlink reports zeros for any other driver.
@@ -70,11 +72,11 @@ var (
 		vfTxPackets:   vfDesc("tx_packets_total", "Packets the VF transmitted since the epoch start (since)."),
 		vfRxMulticast: vfDesc("rx_multicast_total", "Multicast packets the VF received since the epoch start (since)."),
 		vfRxBroadcast: vfDesc("rx_broadcast_total", "Broadcast packets the VF received since the epoch start (since)."),
-		vfRxDropped:   vfDesc("rx_dropped_total", "Packets dropped on the VF's receive path since the epoch start (since); eswitch legacy mode only."),
-		vfTxDropped:   vfDesc("tx_dropped_total", "Packets dropped on the VF's transmit path since the epoch start (since); eswitch legacy mode only."),
+		vfRxDropped:   vfDesc("rx_dropped_total", "Packets dropped on the VF's receive path since the epoch start (since); of mlx5_core in eswitch legacy mode only."),
+		vfTxDropped:   vfDesc("tx_dropped_total", "Packets dropped on the VF's transmit path since the epoch start (since); of mlx5_core in eswitch legacy mode only."),
 	}
 	vfStatsInfoDesc = prometheus.NewDesc("dranet_vfio_vf_stats_info",
-		"The VF counters its PF reports: counters supported, unverified (a PF driver not known to fill them) or unsupported (InfiniBand); drops supported in eswitch legacy mode only.",
+		"The VF counters its PF reports: counters supported, unverified (a PF driver not known to fill them) or unsupported (InfiniBand); drops of mlx5_core supported in eswitch legacy mode only.",
 		slices.Concat(vfLabels, []string{"counters", "drops"}), nil)
 	vfMaxTxRateDesc = vfDesc("max_tx_rate_mbps", "Transmit cap applied to the VF in Mbit/s, 0 = none.")
 
@@ -412,12 +414,11 @@ func (t *Telemetry) readPF(pf *telemetryPF) pfReading {
 	if r.driver, err = t.sysfs.GetDriver(pf.pci); err != nil {
 		klog.V(4).Infof("vfio telemetry: PF %s: %v", pf.pci, err)
 	}
-	switch r.driver {
-	case mlx5Driver:
+	if r.driver != "" {
 		r.mode = telemetryEswitchMode(t.netlink, pf.pci)
-	case "":
-	default:
-		r.mode = ModeLegacy
+		if r.mode == "" && !eswitchDrivers[r.driver] {
+			r.mode = ModeLegacy
+		}
 	}
 	return r
 }
@@ -505,16 +506,15 @@ func (t *Telemetry) commitPF(ch chan<- prometheus.Metric, pf *telemetryPF, r pfR
 	}
 }
 
-// vfStatsSupport tells which counters a VF's PF fills: mlx5 in switchdev mode
-// leaves the drop counters at zero, and an InfiniBand VF reports none. Drops
-// need a legacy mode.
+// vfStatsSupport tells which counters a VF's PF fills: mlx5 fills the drop
+// counters in legacy mode only, and an InfiniBand VF reports none.
 func vfStatsSupport(linkType, driver string, mode Mode) (counters, drops string) {
 	switch {
 	case linkType == LinkTypeInfiniband:
 		return statsUnsupported, statsUnsupported
 	case !vfCounterDrivers[driver]:
 		return statsUnverified, statsUnsupported
-	case mode == ModeLegacy:
+	case driver != mlx5Driver || mode == ModeLegacy:
 		return statsSupported, statsSupported
 	default:
 		return statsSupported, statsUnsupported
