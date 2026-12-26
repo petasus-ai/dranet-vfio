@@ -29,6 +29,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"syscall"
 	"time"
 
@@ -137,11 +138,7 @@ func main() {
 		driver.WithCDIDir(cdiDir), driver.WithInventory(db))
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		if err := errors.Join(vfioDriver.CheckDRA(), vfioDriver.CheckNRI()); err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		}
-	})
+	mux.HandleFunc("/healthz", healthz(map[string]func() error{"dra": vfioDriver.CheckDRA, "nri": vfioDriver.CheckNRI}))
 	mux.Handle("/metrics", promhttp.Handler())
 	// Bind before the driver starts, so a port still held by the previous pod
 	// stops this process before it accepts any claim; kubelet restarts it.
@@ -163,6 +160,24 @@ func main() {
 		klog.Infof("Received shutdown signal: %q. Initiating graceful shutdown...", sig)
 	case <-ctx.Done():
 		klog.Info("Context cancelled. Initiating graceful shutdown...")
+	}
+}
+
+// healthz fails with the reasons of the checks that do. As upstream's,
+// ?exclude=<name> leaves a check out: a liveness probe that excludes them all
+// asks only whether the process answers.
+func healthz(checks map[string]func() error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		excluded := r.URL.Query()["exclude"]
+		var errs []error
+		for name, check := range checks {
+			if !slices.Contains(excluded, name) {
+				errs = append(errs, check())
+			}
+		}
+		if err := errors.Join(errs...); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		}
 	}
 }
 
