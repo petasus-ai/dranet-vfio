@@ -17,6 +17,7 @@ limitations under the License.
 package vfio
 
 import (
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -101,6 +103,7 @@ type fakeNetlink struct {
 	byIdx       map[int]netlink.Link
 	vfInfo      map[string][]*VfInfo // by PF name
 	eswitchMode map[string]string
+	noDevlink   syscall.Errno // for a PF without eswitchMode, ENODEV when 0
 	vlanTable   map[int32][]*nl.BridgeVlanInfo
 	vfIbGuids   map[string]map[int]VfIbGUID // by PF name
 	vfStats     map[string]*PfVfStats       // by PF name
@@ -221,8 +224,12 @@ func (f *fakeNetlink) LinkSetVfHardwareAddr(link netlink.Link, vf int, addr net.
 	f.vfInfo[link.Attrs().Name][vf].Mac = addr
 	return nil
 }
-func (f *fakeNetlink) LinkSetVfVlan(link netlink.Link, vf, vlan int) error {
-	return f.record(fmt.Sprintf("vf-vlan %s %d %d", link.Attrs().Name, vf, vlan))
+func (f *fakeNetlink) LinkSetVfVlan(link netlink.Link, vf, vlan, qos int) error {
+	call := fmt.Sprintf("vf-vlan %s %d %d", link.Attrs().Name, vf, vlan)
+	if qos != 0 {
+		call += fmt.Sprintf(" qos %d", qos)
+	}
+	return f.record(call)
 }
 func (f *fakeNetlink) LinkSetVfState(link netlink.Link, vf int, state uint32) error {
 	return f.record(fmt.Sprintf("vf-state %s %d %d", link.Attrs().Name, vf, state))
@@ -358,7 +365,7 @@ func (f *fakeNetlink) BridgeVlanList() (map[int32][]*nl.BridgeVlanInfo, error) {
 func (f *fakeNetlink) DevLinkGetEswitchMode(pfPci string) (string, error) {
 	mode, ok := f.eswitchMode[pfPci]
 	if !ok {
-		return "", fmt.Errorf("devlink get device %s: not found", pfPci)
+		return "", fmt.Errorf("devlink get device %s: %w", pfPci, cmp.Or(f.noDevlink, unix.ENODEV))
 	}
 	return mode, nil
 }
@@ -438,6 +445,77 @@ func TestApplyLegacy(t *testing.T) {
 	nlops.hasCall(t, "vf-mac enp8s0f0 3 aa:bb:cc:dd:ee:03")
 	nlops.hasCall(t, "vf-vlan enp8s0f0 3 7")
 	nlops.hasCall(t, "vf-state enp8s0f0 3 2")
+}
+
+// The VLAN priority a VF had goes with its VLAN, into the checkpoint and back
+// on a rollback or a restore. An entry without one restores priority 0.
+func TestLegacyVlanPriority(t *testing.T) {
+	_, nlops, configurer := legacyFixture()
+	nlops.vfInfo["enp8s0f0"][3].VlanQos = 3
+	state, err := planAndApply(configurer, Spec{PCIAddress: testVF}, &ClaimParams{Vlan: ptr.To(100)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nlops.hasCall(t, "vf-vlan enp8s0f0 3 100")
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored HostState
+	if err := json.Unmarshal(data, &stored); err != nil {
+		t.Fatal(err)
+	}
+	// The kernel reports the claim's VLAN by now: the retry keeps the original.
+	nlops.vfInfo["enp8s0f0"][3].Vlan, nlops.vfInfo["enp8s0f0"][3].VlanQos = 100, 0
+
+	nlops.calls = nil
+	nlops.failOn["vf-rate enp8s0f0 3 0 0"] = unix.EIO
+	nlops.vfInfo["enp8s0f0"][3].MaxTxRate = 700
+	if _, err := planAndApply(configurer, Spec{PCIAddress: testVF}, &ClaimParams{Vlan: ptr.To(100)}, &stored); err == nil {
+		t.Fatal("the refused rate did not fail the prepare")
+	}
+	nlops.hasCall(t, "vf-vlan enp8s0f0 3 7 qos 3")
+	delete(nlops.failOn, "vf-rate enp8s0f0 3 0 0")
+
+	nlops.calls = nil
+	if errs := configurer.Restore(&stored); len(errs) > 0 {
+		t.Fatalf("restore errors: %v", errs)
+	}
+	nlops.hasCall(t, "vf-vlan enp8s0f0 3 7 qos 3")
+
+	nlops.calls = nil
+	stored.OrigVlanQos = 0
+	if errs := configurer.Restore(&stored); len(errs) > 0 {
+		t.Fatalf("restore errors: %v", errs)
+	}
+	nlops.hasCall(t, "vf-vlan enp8s0f0 3 7")
+}
+
+// A PF driver that registers no devlink device has no eswitch mode, nor has a
+// kernel without devlink: legacy. Such a driver may not set the link state
+// either, which stops neither the prepare nor the restore.
+func TestApplyLegacyWithoutDevlink(t *testing.T) {
+	for _, errno := range []syscall.Errno{unix.ENODEV, unix.ENOENT} {
+		t.Run(unix.ErrnoName(errno), func(t *testing.T) {
+			_, nlops, configurer := legacyFixture()
+			delete(nlops.eswitchMode, testPF)
+			nlops.noDevlink = errno
+			nlops.failOn["vf-state enp8s0f0 3 0"] = unix.EOPNOTSUPP
+			nlops.failOn["vf-state enp8s0f0 3 2"] = unix.EOPNOTSUPP
+			state, err := planAndApply(configurer, Spec{PCIAddress: testVF}, &ClaimParams{Vlan: ptr.To(100)}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Mode != ModeLegacy {
+				t.Fatalf("mode = %s", state.Mode)
+			}
+			nlops.hasCall(t, "vf-vlan enp8s0f0 3 100")
+			if errs := configurer.Restore(state); len(errs) > 0 {
+				t.Fatalf("restore errors: %v", errs)
+			}
+			nlops.hasCall(t, "vf-vlan enp8s0f0 3 7")
+		})
+	}
 }
 
 func TestApplyLegacyRollbackOnFailure(t *testing.T) {

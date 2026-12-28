@@ -291,7 +291,7 @@ dranet_vfio_vf_rx_multicast_total{` + unheld + `} 0
 # TYPE dranet_vfio_vf_rx_packets_total counter
 dranet_vfio_vf_rx_packets_total{` + held + `} 100
 dranet_vfio_vf_rx_packets_total{` + unheld + `} 0
-# HELP dranet_vfio_vf_stats_info The VF counters its PF reports: counters supported, unverified (a PF driver not known to fill them) or unsupported (InfiniBand); drops supported in eswitch legacy mode only.
+# HELP dranet_vfio_vf_stats_info The VF counters its PF reports: counters supported, unverified (a PF driver not known to fill them) or unsupported (InfiniBand); drops of mlx5_core supported in eswitch legacy mode only.
 # TYPE dranet_vfio_vf_stats_info gauge
 dranet_vfio_vf_stats_info{` + claimed + "," + support + "," + vf2 + `} 1
 dranet_vfio_vf_stats_info{` + unclaimed + "," + support + "," + vf3 + `} 1
@@ -427,24 +427,43 @@ func TestTelemetryUnverifiedDriver(t *testing.T) {
 	}
 }
 
-// A PF driver other than mlx5 has no eswitch mode: its VFs are legacy,
-// drops included, whatever devlink answers.
-func TestTelemetryLegacyDriver(t *testing.T) {
-	for _, driver := range []string{"i40e", "ice"} {
-		t.Run(driver, func(t *testing.T) {
+// A PF driver other than mlx5 counts drops in every mode. One that can state
+// an eswitch mode and does not has an unknown one; another has legacy VFs.
+func TestTelemetryOtherDrivers(t *testing.T) {
+	for _, tc := range []struct{ driver, stated, mode string }{
+		{"i40e", "", "legacy"},
+		{"ice", "legacy", "legacy"},
+		{"ice", "switchdev", "switchdev"},
+		{"ice", "", ""},
+	} {
+		t.Run(tc.driver+" "+tc.stated, func(t *testing.T) {
 			f := newTelemetryFixture()
-			f.sysfs.driver[telPF] = driver
-			f.netlink.eswitchMode[telPF] = ""
+			f.sysfs.driver[telPF] = tc.driver
+			f.netlink.eswitchMode[telPF] = tc.stated
 			a := f.holders[telVF][0]
 			f.set(2, vfCounters{100, 200, 1, 2, 0, 0, 10, 20})
-			got := scrape(t, f.tel)
-			expectSeries(t, got, map[string]float64{
-				vfSeries("dranet_vfio_vf_stats_info", telVF, 2, a, telStart, "counters", "supported", "drops", "supported"):         1,
-				vfSeries("dranet_vfio_vf_rx_bytes_total", telVF, 2, a, telStart):                                                    0,
-				vfSeries("dranet_vfio_vf_tx_dropped_total", telVF, 2, a, telStart):                                                  0,
-				pfSeries("dranet_vfio_pf_link_info", "duplex", "full", "autoneg", "on", "eswitch_mode", "legacy", "driver", driver): 1,
+			scrape(t, f.tel)
+			f.set(2, vfCounters{100, 200, 1, 2, 0, 0, 13, 27})
+			expectSeries(t, scrape(t, f.tel), map[string]float64{
+				vfSeries("dranet_vfio_vf_stats_info", telVF, 2, a, telStart, "counters", "supported", "drops", "supported"):           1,
+				vfSeries("dranet_vfio_vf_rx_dropped_total", telVF, 2, a, telStart):                                                    3,
+				vfSeries("dranet_vfio_vf_tx_dropped_total", telVF, 2, a, telStart):                                                    7,
+				pfSeries("dranet_vfio_pf_link_info", "duplex", "full", "autoneg", "on", "eswitch_mode", tc.mode, "driver", tc.driver): 1,
 			})
 		})
+	}
+}
+
+// No answer to the eswitch query is an unknown mode where the PF driver can run
+// in switchdev mode.
+func TestTelemetryUnansweredEswitchMode(t *testing.T) {
+	f := newTelemetryFixture()
+	f.netlink.eswitchMode[telPF] = ""
+	for driver, want := range map[string]Mode{mlx5Driver: "", "ice": "", "bnxt_en": "", "nfp": "", "igb": ModeLegacy} {
+		f.sysfs.driver[telPF] = driver
+		if got := f.tel.readPF(&telemetryPF{pci: telPF}).mode; got != want {
+			t.Errorf("%s: mode %q, want %q", driver, got, want)
+		}
 	}
 }
 

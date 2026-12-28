@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -44,6 +45,7 @@ import (
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -57,43 +59,74 @@ const (
 // The hooks NodePrepareResources and NodeUnprepareResources are needed to collect the necessary
 // information so the NRI hooks can perform the configuration and attachment of Pods at runtime.
 
+// PublishResources is the only goroutine that publishes the ResourceSlice, so
+// the publications are in sequence and the last one has the latest state.
 func (np *NetworkDriver) PublishResources(ctx context.Context) {
 	klog.V(2).Infof("Publishing resources")
+	// lastLive is the last inventory received. A request on republishCh
+	// publishes it again without a new scan.
+	var lastLive []resourceapi.Device
+	hasLive := false
 	for {
 		select {
 		// Wait for updates from the host-discovered (live) device inventory
-		case live := <-np.netdb.GetResources(ctx):
+		case live, ok := <-np.netdb.GetResources(ctx):
+			if !ok {
+				return
+			}
 			klog.V(3).Infof("Got %d devices from inventory: %s", len(live), formatDeviceNames(live, 15))
-
-			// Fetch device snapshots from BoltDB store and merge
-			merged := live
-			if features.DefaultFeatureGate.Enabled(features.PersistentResourceSliceAttributes) {
-				snapshots := np.podConfigStore.GetAllocatedDeviceSnapshots()
-				merged = mergeDevices(live, snapshots)
-			}
-
-			// Apply filtering on the merged set of devices
-			filtered := filter.FilterDevices(np.celProgram, merged)
-
-			klog.V(3).Infof("After database merging and filtering, publishing %d devices in ResourceSlice(s): %s", len(filtered), formatDeviceNames(filtered, 15))
-
-			np.publishResourcesPrometheusMetrics(filtered)
-
-			resources := resourceslice.DriverResources{
-				Pools: map[string]resourceslice.Pool{
-					np.nodeName: {Slices: carrySlices(filtered)},
-				},
-			}
-			err := np.draPlugin.PublishResources(ctx, resources)
-			if err != nil {
-				klog.Error(err, "unexpected error trying to publish resources")
-			} else {
-				lastPublishedTime.SetToCurrentTime()
+			lastLive, hasLive = live, true
+			np.publishDevices(ctx, lastLive)
+		case <-np.republishCh:
+			if hasLive {
+				np.publishDevices(ctx, lastLive)
 			}
 		case <-ctx.Done():
 			klog.Error(ctx.Err(), "context canceled")
 			return
 		}
+	}
+}
+
+// requestRepublish asks PublishResources to publish again from the last
+// inventory, without a new scan. It does not block. A request that is already
+// pending is sufficient, because PublishResources reads the device snapshots
+// after it takes the request.
+func (np *NetworkDriver) requestRepublish() {
+	select {
+	case np.republishCh <- struct{}{}:
+	default:
+	}
+}
+
+// publishDevices merges the live inventory with the snapshots of the allocated
+// devices, applies the CEL filter, and gives the result to draPlugin. Only
+// PublishResources calls it.
+func (np *NetworkDriver) publishDevices(ctx context.Context, live []resourceapi.Device) {
+	// Fetch device snapshots from BoltDB store and merge
+	merged := live
+	if features.DefaultFeatureGate.Enabled(features.PersistentResourceSliceAttributes) {
+		snapshots := np.podConfigStore.GetAllocatedDeviceSnapshots()
+		merged = mergeDevices(live, snapshots)
+	}
+
+	// Apply filtering on the merged set of devices
+	filtered := filter.FilterDevices(np.celProgram, merged)
+
+	klog.V(3).Infof("After database merging and filtering, publishing %d devices in ResourceSlice(s): %s", len(filtered), formatDeviceNames(filtered, 15))
+
+	np.publishResourcesPrometheusMetrics(filtered)
+
+	resources := resourceslice.DriverResources{
+		Pools: map[string]resourceslice.Pool{
+			np.nodeName: {Slices: carrySlices(filtered)},
+		},
+	}
+	err := np.draPlugin.PublishResources(ctx, resources)
+	if err != nil {
+		klog.Error(err, "unexpected error trying to publish resources")
+	} else {
+		lastPublishedTime.SetToCurrentTime()
 	}
 }
 
@@ -138,6 +171,9 @@ func (np *NetworkDriver) PrepareResourceClaims(ctx context.Context, claims []*re
 func (np *NetworkDriver) prepareResourceClaims(ctx context.Context, claims []*resourceapi.ResourceClaim) (map[types.UID]kubeletplugin.PrepareResult, error) {
 	if len(claims) == 0 {
 		return nil, nil
+	}
+	if !np.nriConnected.Load() {
+		return nil, fmt.Errorf("NRI plugin %s is not connected to container runtime", np.driverName)
 	}
 	result := make(map[types.UID]kubeletplugin.PrepareResult)
 
@@ -566,6 +602,16 @@ func (np *NetworkDriver) unprepareResourceClaims(ctx context.Context, claims []k
 			klog.Infof("error unpreparing ressources for claim %s/%s : %v", claim.Namespace, claim.Name, err)
 		}
 	}
+
+	// The claims' device snapshots are gone. When PersistentResourceSliceAttributes
+	// is enabled, publish again from the last inventory so the ResourceSlice
+	// drops the deleted snapshots without the delay of an inventory scan. Also
+	// queue an async rescan for devices that returned without a netlink event.
+	if features.DefaultFeatureGate.Enabled(features.PersistentResourceSliceAttributes) {
+		np.requestRepublish()
+	}
+	np.netdb.RequestRescan()
+
 	return result, nil
 }
 
@@ -817,12 +863,24 @@ func mergeDevices(live, snapshot []resourceapi.Device) []resourceapi.Device {
 	merged := make(map[string]resourceapi.Device)
 
 	// 1. Initial Load from Host Scan (Live devices)
+	liveAddresses := sets.New[string]()
 	for _, dev := range live {
 		merged[dev.Name] = dev
+		for _, attr := range addressAttributes {
+			for _, address := range splitAddresses(dev.Attributes[attr]) {
+				liveAddresses.Insert(addressKey(address))
+			}
+		}
 	}
 
 	// 2. Merge database snapshots
 	for _, dev := range snapshot {
+		// An address that a live device publishes now belongs to that device.
+		// Keeping it in a snapshot as well would publish it twice, for
+		// example after a host agent moved it to another interface while
+		// the snapshot's netdev was in a pod.
+		dev = dropLiveAddresses(dev, liveAddresses)
+
 		liveDev, exists := merged[dev.Name]
 		if !exists {
 			// Device is completely missing from host (e.g. virtual interface in pod namespace).
@@ -849,6 +907,17 @@ func mergeDevices(live, snapshot []resourceapi.Device) []resourceapi.Device {
 func mergeDeviceStructs(live, snap resourceapi.Device) resourceapi.Device {
 	merged := *live.DeepCopy()
 
+	// When the live scan sees the netdev, it is back in the host namespace
+	// and the scan reports every attribute it has. An attribute missing from
+	// the live device, such as dra.net/ipv4 on an interface without a global
+	// address, is absent on the host right now, so filling it from the
+	// snapshot taken at prepare time would publish stale data. Treat the
+	// netdev as present only when dra.net/ifName is set to a non-empty
+	// value; otherwise keep merging the snapshot.
+	if attr, ok := live.Attributes[apis.AttrInterfaceName]; ok && attr.StringValue != nil && *attr.StringValue != "" {
+		return merged
+	}
+
 	if merged.Attributes == nil {
 		merged.Attributes = make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute)
 	}
@@ -868,4 +937,62 @@ func mergeDeviceStructs(live, snap resourceapi.Device) resourceapi.Device {
 	}
 
 	return merged
+}
+
+// addressAttributes are the device attributes that hold comma separated
+// lists of interface addresses.
+var addressAttributes = []resourceapi.QualifiedName{apis.AttrIPv4, apis.AttrIPv6}
+
+// splitAddresses returns the addresses in a comma separated address
+// attribute.
+func splitAddresses(attr resourceapi.DeviceAttribute) []string {
+	if attr.StringValue == nil || *attr.StringValue == "" {
+		return nil
+	}
+	return strings.Split(*attr.StringValue, ",")
+}
+
+// addressKey identifies an address by its IP, so the same IP published with
+// a different prefix length still counts as the same address.
+func addressKey(address string) string {
+	if prefix, err := netip.ParsePrefix(address); err == nil {
+		return prefix.Addr().String()
+	}
+	if addr, err := netip.ParseAddr(address); err == nil {
+		return addr.String()
+	}
+	return address
+}
+
+// dropLiveAddresses returns dev without the addresses in liveAddresses. An
+// address attribute left with no addresses is removed. dev is not modified.
+func dropLiveAddresses(dev resourceapi.Device, liveAddresses sets.Set[string]) resourceapi.Device {
+	if liveAddresses.Len() == 0 {
+		return dev
+	}
+	var out *resourceapi.Device
+	for _, attr := range addressAttributes {
+		addresses := splitAddresses(dev.Attributes[attr])
+		kept := make([]string, 0, len(addresses))
+		for _, address := range addresses {
+			if !liveAddresses.Has(addressKey(address)) {
+				kept = append(kept, address)
+			}
+		}
+		if len(kept) == len(addresses) {
+			continue
+		}
+		if out == nil {
+			out = dev.DeepCopy()
+		}
+		if len(kept) == 0 {
+			delete(out.Attributes, attr)
+		} else {
+			out.Attributes[attr] = resourceapi.DeviceAttribute{StringValue: ptr.To(strings.Join(kept, ","))}
+		}
+	}
+	if out == nil {
+		return dev
+	}
+	return *out
 }

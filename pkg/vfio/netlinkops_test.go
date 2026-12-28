@@ -28,13 +28,14 @@ import (
 
 // vfInfoEntry builds one IFLA_VF_INFO as rtnl_fill_vfinfo does, the VF
 // number in each setting; the VF's MAC ends in its number, its VLAN is
-// 100 plus it and its minimum rate a tenth of the maximum.
+// 100 plus it, its VLAN priority its number and its minimum rate a tenth of
+// the maximum.
 func vfInfoEntry(macVf, rateVf, maxTxRate uint32, counters map[int]uint64) *nl.RtAttr {
 	entry := nl.NewRtAttr(nl.IFLA_VF_INFO, nil)
 	mac := nl.VfMac{Vf: macVf}
 	copy(mac.Mac[:], []byte{0x02, 0, 0, 0, 0, byte(macVf)})
 	entry.AddRtAttr(nl.IFLA_VF_MAC, mac.Serialize())
-	vlan := nl.VfVlan{Vf: macVf, Vlan: 100 + macVf}
+	vlan := nl.VfVlan{Vf: macVf, Vlan: 100 + macVf, Qos: macVf}
 	entry.AddRtAttr(nl.IFLA_VF_VLAN, vlan.Serialize())
 	rate := nl.VfRate{Vf: rateVf, MinTxRate: maxTxRate / 10, MaxTxRate: maxTxRate}
 	entry.AddRtAttr(nl.IFLA_VF_RATE, rate.Serialize())
@@ -99,7 +100,7 @@ func TestParseVfStats(t *testing.T) {
 			0: {RxPackets: 1, TxPackets: 2, RxBytes: 3, TxBytes: 4, Broadcast: 5, Multicast: 6, RxDropped: 7, TxDropped: 8,
 				Mac: net.HardwareAddr{0x02, 0, 0, 0, 0, 0}, Vlan: 100, LinkState: nl.IFLA_VF_LINK_STATE_ENABLE},
 			2: {RxPackets: 21, TxPackets: 22, RxBytes: 23, TxBytes: 24, Broadcast: 25, Multicast: 26, RxDropped: 27, TxDropped: 28,
-				MinTxRate: 100, MaxTxRate: 1000, Mac: net.HardwareAddr{0x02, 0, 0, 0, 0, 2}, Vlan: 102, LinkState: nl.IFLA_VF_LINK_STATE_ENABLE},
+				MinTxRate: 100, MaxTxRate: 1000, Mac: net.HardwareAddr{0x02, 0, 0, 0, 0, 2}, Vlan: 102, VlanQos: 2, LinkState: nl.IFLA_VF_LINK_STATE_ENABLE},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {

@@ -17,18 +17,25 @@ limitations under the License.
 package inventory
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/jaypipes/ghw"
 	"github.com/jaypipes/pcidb"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+	"golang.org/x/time/rate"
+	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -902,6 +909,109 @@ func TestAddPCIAttributes(t *testing.T) {
 			t.Error("legacy NUMA attribute should require ghw metadata")
 		}
 	})
+
+	t.Run("enriches children of two netdevs sharing one PCI function", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestSysfsFile(t, root, "devices/pci0000:00/0000:00:1f.0/numa_node", "1\n")
+		writeTestSysfsFile(t, root, "devices/system/node/node1/distance", "12 10 12\n")
+		pciBusDir := filepath.Join(root, "bus/pci/devices")
+		if err := os.MkdirAll(pciBusDir, 0o755); err != nil {
+			t.Fatalf("create fake pci bus dir: %v", err)
+		}
+		if err := os.Symlink("../../../devices/pci0000:00/0000:00:1f.0", filepath.Join(pciBusDir, "0000:00:1f.0")); err != nil {
+			t.Fatalf("create fake pci device symlink: %v", err)
+		}
+
+		// Resolve both children through distinct netdev indices sharing one BDF.
+		linksByIndex := map[int]netlink.Link{
+			1: &netlink.Device{LinkAttrs: netlink.LinkAttrs{Index: 1, Name: "eth0", NetNsID: -1}},
+			2: &netlink.Device{LinkAttrs: netlink.LinkAttrs{Index: 2, Name: "eth1", NetNsID: -1}},
+		}
+		children := []netlink.Link{
+			&netlink.Macvlan{LinkAttrs: netlink.LinkAttrs{Index: 10, ParentIndex: 1, NetNsID: -1}},
+			&netlink.IPVlan{LinkAttrs: netlink.LinkAttrs{Index: 11, ParentIndex: 2, NetNsID: -1}},
+		}
+		pciAddrFn := func(name string) (*pciAddress, error) {
+			if name == "eth0" || name == "eth1" {
+				return &pciAddress{domain: "0000", bus: "00", device: "1f", function: "0"}, nil
+			}
+			return nil, fmt.Errorf("no PCI address for %s", name)
+		}
+		devices := []hostDevice{
+			{
+				parentPCIAddress: resolveParentPCIAddress(children[0], linksByIndex, pciAddrFn),
+				Device: resourceapi.Device{
+					Name: "mv0",
+					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+						apis.AttrInterfaceName: {StringValue: ptr.To("mv0")},
+						apis.AttrType:          {StringValue: ptr.To("macvlan")},
+						apis.AttrMac:           {StringValue: ptr.To("02:00:00:00:00:01")},
+						apis.AttrMTU:           {IntValue: ptr.To(int64(1500))},
+						apis.AttrVirtual:       {BoolValue: ptr.To(true)},
+					},
+				},
+			},
+			{
+				parentPCIAddress: resolveParentPCIAddress(children[1], linksByIndex, pciAddrFn),
+				Device: resourceapi.Device{
+					Name: "iv0",
+					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+						apis.AttrInterfaceName: {StringValue: ptr.To("iv0")},
+						apis.AttrType:          {StringValue: ptr.To("ipvlan")},
+						apis.AttrVirtual:       {BoolValue: ptr.To(true)},
+					},
+				},
+			},
+		}
+
+		db := &DB{
+			numaAttributeForm: deviceattribute.ListAttribute,
+			deviceAttributeMachineModifiers: []deviceattribute.MachineModifier{
+				deviceattribute.WithFSFromRoot(root),
+			},
+		}
+
+		result := db.addPCIAttributes(devices, pciInfo)
+		if result[0].pciClass != "" {
+			t.Errorf("virtual device pciClass = %q, want empty", result[0].pciClass)
+		}
+		want := resourceapi.Device{
+			Name: "mv0",
+			Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+				apis.AttrInterfaceName: {StringValue: ptr.To("mv0")},
+				apis.AttrType:          {StringValue: ptr.To("macvlan")},
+				apis.AttrMac:           {StringValue: ptr.To("02:00:00:00:00:01")},
+				apis.AttrMTU:           {IntValue: ptr.To(int64(1500))},
+				apis.AttrVirtual:       {BoolValue: ptr.To(true)},
+				apis.AttrNUMANode:      {IntValue: ptr.To(int64(0))},
+				apis.AttrPCIVendor:     {StringValue: ptr.To("Intel Corp.")},
+				apis.AttrPCIDevice:     {StringValue: ptr.To("Ethernet Controller")},
+				apis.AttrPCISubsystem:  {StringValue: ptr.To("0x5678")},
+				deviceattribute.StandardDeviceAttributeNUMANode: {IntValues: []int64{1, 0, 2}},
+				deviceattribute.StandardDeviceAttributePCIeRoot: {StringValue: ptr.To("pci0000:00")},
+			},
+		}
+		if diff := cmp.Diff(want, result[0].Device); diff != "" {
+			t.Fatalf("virtual device mismatch (-want +got):\n%s", diff)
+		}
+		want.Name = "iv0"
+		want.Attributes[apis.AttrInterfaceName] = resourceapi.DeviceAttribute{StringValue: ptr.To("iv0")}
+		want.Attributes[apis.AttrType] = resourceapi.DeviceAttribute{StringValue: ptr.To("ipvlan")}
+		delete(want.Attributes, apis.AttrMac)
+		delete(want.Attributes, apis.AttrMTU)
+		if diff := cmp.Diff(want, result[1].Device); diff != "" {
+			t.Fatalf("second child mismatch (-want +got):\n%s", diff)
+		}
+		if result[1].pciClass != "" {
+			t.Errorf("second child pciClass = %q, want empty", result[1].pciClass)
+		}
+
+		// Mutating one child's list attribute must not affect a sibling sharing the parent.
+		result[0].Attributes[deviceattribute.StandardDeviceAttributeNUMANode].IntValues[0] = 99
+		if got := result[1].Attributes[deviceattribute.StandardDeviceAttributeNUMANode].IntValues[0]; got != 1 {
+			t.Fatalf("sibling NUMA list aliased: got %d, want 1", got)
+		}
+	})
 }
 
 func writeTestSysfsFile(t *testing.T, root, name, contents string) {
@@ -1107,4 +1217,359 @@ func TestGetDeviceReturnsPublishedDevice(t *testing.T) {
 	if diff := cmp.Diff(resourceapi.Device{Name: "dev"}, got); diff != "" {
 		t.Errorf("GetDevice() mismatch (-want +got):\n%s", diff)
 	}
+}
+
+func TestRunRescansOnAddressChange(t *testing.T) {
+	userns.Run(t, testRunRescansOnAddressChange, syscall.CLONE_NEWNET)
+}
+
+// testRunRescansOnAddressChange runs inside a fresh network namespace. It
+// adds an address to an interface that already exists and checks that Run
+// publishes the new ipv4 attribute well before the periodic poll would.
+func testRunRescansOnAddressChange(t *testing.T) {
+	const ifName = "veth0"
+	la := netlink.NewLinkAttrs()
+	la.Name = ifName
+	link := &netlink.Veth{LinkAttrs: la, PeerName: "veth1"}
+	if err := netlink.LinkAdd(link); err != nil {
+		t.Fatalf("failed to add veth pair %s: %v", ifName, err)
+	}
+	// The pair stays down: no IPv6 autoconfiguration or carrier events, so
+	// the only netlink events after the initial scan are the address changes
+	// below.
+
+	db := New(
+		WithRateLimiter(rate.NewLimiter(rate.Inf, 1)),
+		// Far longer than the test timeout, so only a netlink event can
+		// trigger the rescan.
+		WithMaxPollInterval(time.Hour),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() { runErr <- db.Run(ctx) }()
+	updates := db.GetResources(ctx)
+	defer func() {
+		cancel()
+		if err := <-runErr; err != context.Canceled {
+			t.Errorf("Run() = %v, want %v", err, context.Canceled)
+		}
+	}()
+
+	timeout := time.After(10 * time.Second)
+	// waitFor returns once a published scan has the veth device and pred
+	// accepts its ipv4 attribute, or fails the test on timeout.
+	waitFor := func(what string, pred func(ipv4 *string) bool) {
+		t.Helper()
+		for {
+			select {
+			case devices, ok := <-updates:
+				if !ok {
+					t.Fatalf("Run stopped while waiting for %s", what)
+				}
+				if device := findDevice(devices, ifName); device != nil && pred(device.Attributes[apis.AttrIPv4].StringValue) {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+
+	waitFor("the initial scan without an address", func(ipv4 *string) bool { return ipv4 == nil })
+
+	addr, err := netlink.ParseAddr("192.0.2.10/24")
+	if err != nil {
+		t.Fatalf("failed to parse address: %v", err)
+	}
+	if err := netlink.AddrAdd(link, addr); err != nil {
+		t.Fatalf("failed to add address to %s: %v", ifName, err)
+	}
+	waitFor("the scan with the added address", func(ipv4 *string) bool {
+		return ipv4 != nil && *ipv4 == "192.0.2.10/24"
+	})
+
+	if err := netlink.AddrDel(link, addr); err != nil {
+		t.Fatalf("failed to delete address from %s: %v", ifName, err)
+	}
+	waitFor("the scan after the address was removed", func(ipv4 *string) bool { return ipv4 == nil })
+}
+
+func findDevice(devices []resourceapi.Device, ifName string) *resourceapi.Device {
+	for i := range devices {
+		if name := devices[i].Attributes[apis.AttrInterfaceName].StringValue; name != nil && *name == ifName {
+			return &devices[i]
+		}
+	}
+	return nil
+}
+
+func TestSetIPFamilies(t *testing.T) {
+	userns.Run(t, testSetIPFamilies_Namespaced, syscall.CLONE_NEWNET)
+}
+
+func testSetIPFamilies_Namespaced(t *testing.T) {
+	if err := netlink.LinkSetUp(&netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "lo"}}); err != nil {
+		t.Fatalf("failed to bring lo up: %v", err)
+	}
+
+	ipv4Subnet, _ := netlink.ParseAddr("192.168.10.2/24")
+	ipv6Subnet, _ := netlink.ParseAddr("fd00:10::2/64")
+	ipv6Subnet.Flags = unix.IFA_F_NODAD
+	links := make(map[string]netlink.Link)
+	for _, name := range []string{"eth0", "eth1", "rdma0"} {
+		dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}
+		if err := netlink.LinkAdd(dummy); err != nil {
+			t.Fatalf("failed to add dummy %s: %v", name, err)
+		}
+		if err := netlink.LinkSetUp(dummy); err != nil {
+			t.Fatalf("failed to set %s up: %v", name, err)
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatalf("failed to look up %s: %v", name, err)
+		}
+		if err := netlink.AddrAdd(link, ipv4Subnet); err != nil {
+			t.Fatalf("failed to add IPv4 addr to %s: %v", name, err)
+		}
+		if err := netlink.AddrAdd(link, ipv6Subnet); err != nil {
+			t.Fatalf("failed to add IPv6 addr to %s: %v", name, err)
+		}
+		links[name] = link
+	}
+
+	_, defaultIPv4, _ := net.ParseCIDR("0.0.0.0/0")
+	_, defaultIPv6, _ := net.ParseCIDR("::/0")
+	if err := netlink.RouteAdd(&netlink.Route{
+		Family:    netlink.FAMILY_V4,
+		Dst:       defaultIPv4,
+		Gw:        net.ParseIP("192.168.10.1"),
+		LinkIndex: links["eth0"].Attrs().Index,
+		Priority:  100,
+		Table:     unix.RT_TABLE_MAIN,
+	}); err != nil {
+		t.Fatalf("failed to add IPv4 default route: %v", err)
+	}
+	if err := netlink.RouteAdd(&netlink.Route{
+		Family:    netlink.FAMILY_V6,
+		Dst:       defaultIPv6,
+		Gw:        net.ParseIP("fd00:10::1"),
+		LinkIndex: links["rdma0"].Attrs().Index,
+		Priority:  100,
+		Table:     unix.RT_TABLE_MAIN,
+	}); err != nil {
+		t.Fatalf("failed to add IPv6 default route: %v", err)
+	}
+
+	t.Run("before Run initializes without queuing redundant rescan", func(t *testing.T) {
+		db := New()
+		db.SetIPFamilies(sets.New(v1.IPv4Protocol))
+		if len(db.rescanCh) != 0 {
+			t.Errorf("SetIPFamilies before first scan queued rescan (%d), want 0", len(db.rescanCh))
+		}
+		if diff := cmp.Diff(sets.New("eth0"), db.getGwInterfaces()); diff != "" {
+			t.Errorf("getGwInterfaces() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("async update during Run un-excludes unused family uplink", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		db := New(
+			WithRateLimiter(rate.NewLimiter(rate.Every(10*time.Millisecond), 5)),
+			WithMaxPollInterval(time.Hour),
+		)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- db.Run(ctx)
+		}()
+		updates := db.GetResources(ctx)
+		defer func() {
+			cancel()
+			<-errCh
+		}()
+
+		ifNames := func(devices []resourceapi.Device) sets.Set[string] {
+			out := sets.New[string]()
+			for _, d := range devices {
+				if attr, ok := d.Attributes[apis.AttrInterfaceName]; ok && attr.StringValue != nil {
+					out.Insert(*attr.StringValue)
+				}
+			}
+			return out
+		}
+
+		timeout := time.After(5 * time.Second)
+		waitFor := func(what string, pred func(sets.Set[string]) bool) {
+			t.Helper()
+			for {
+				select {
+				case devices, ok := <-updates:
+					if !ok {
+						t.Fatalf("Run stopped while waiting for %s", what)
+					}
+					got := ifNames(devices)
+					if got.Has("eth0") {
+						t.Fatalf("IPv4 uplink eth0 must never be published, got: %v", sets.List(got))
+					}
+					if pred(got) {
+						return
+					}
+				case <-timeout:
+					t.Fatalf("timed out waiting for %s", what)
+				}
+			}
+		}
+
+		// Initial scan has unknown IP families -> excludes both eth0 (v4) and rdma0 (v6).
+		waitFor("initial scan excluding both uplinks", func(got sets.Set[string]) bool {
+			return got.Has("eth1") && !got.Has("rdma0")
+		})
+
+		// Node addresses arrive asynchronously for an IPv4-only cluster.
+		db.SetIPFamilies(sets.New(v1.IPv4Protocol))
+
+		// Subsequent scan publishes rdma0 while keeping eth0 excluded.
+		waitFor("rescan publishing rdma0 after SetIPFamilies(IPv4)", func(got sets.Set[string]) bool {
+			return got.Has("eth1") && got.Has("rdma0")
+		})
+
+		// Duplicate call with identical families is a no-op.
+		db.SetIPFamilies(sets.New(v1.IPv4Protocol))
+		if len(db.rescanCh) != 0 {
+			t.Errorf("duplicate SetIPFamilies queued rescan (%d), want 0", len(db.rescanCh))
+		}
+	})
+
+	t.Run("concurrent SetIPFamilies and scan are race-free", func(t *testing.T) {
+		db := New()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				if i%2 == 0 {
+					db.SetIPFamilies(sets.New(v1.IPv4Protocol))
+				} else {
+					db.SetIPFamilies(sets.New(v1.IPv4Protocol, v1.IPv6Protocol))
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				_, _ = db.GetNetInterfaceName("absent-device")
+			}
+		}()
+		wg.Wait()
+	})
+}
+
+func TestRunCanRestartAndCancelWithoutConsumer(t *testing.T) {
+	userns.Run(t, testRunCanRestartAndCancelWithoutConsumer, syscall.CLONE_NEWNET)
+}
+
+// testRunCanRestartAndCancelWithoutConsumer verifies that DB.Run exits cleanly
+// when ctx is canceled even with no consumer reading GetResources, leaves the
+// notifications channel open, and can be invoked again on the same DB without
+// panicking on a closed channel.
+func testRunCanRestartAndCancelWithoutConsumer(t *testing.T) {
+	const ifName = "veth0"
+	la := netlink.NewLinkAttrs()
+	la.Name = ifName
+	link := &netlink.Veth{LinkAttrs: la, PeerName: "veth1"}
+	if err := netlink.LinkAdd(link); err != nil {
+		t.Fatalf("failed to add veth pair %s: %v", ifName, err)
+	}
+
+	db := New(
+		WithRateLimiter(rate.NewLimiter(rate.Inf, 1)),
+		WithMaxPollInterval(time.Hour),
+	)
+	updates := db.GetResources(context.Background())
+
+	// Attempt 1: run without reading updates so Run blocks attempting to send
+	// its initial scan. Canceling ctx must let Run return promptly without
+	// draining or closing the notifications channel.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	runErr1 := make(chan error, 1)
+	go func() { runErr1 <- db.Run(ctx1) }()
+
+	scanDeadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, ok := db.GetDevice(ifName); ok {
+			break
+		}
+		if time.Now().After(scanDeadline) {
+			cancel1()
+			t.Fatalf("timed out waiting for initial scan to populate %s", ifName)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel1()
+
+	select {
+	case err := <-runErr1:
+		if err != context.Canceled {
+			t.Fatalf("first Run() = %v, want %v", err, context.Canceled)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Run() blocked after context cancellation with no consumer")
+	}
+
+	select {
+	case _, ok := <-updates:
+		if !ok {
+			t.Fatal("notifications channel was closed when Run returned")
+		}
+	default:
+	}
+
+	// Attempt 2: retry Run on the same DB. If Run closed db.notifications,
+	// this would panic with "send on closed channel" on its first scan.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	runErr2 := make(chan error, 1)
+	go func() { runErr2 <- db.Run(ctx2) }()
+	defer func() {
+		cancel2()
+		select {
+		case err := <-runErr2:
+			if err != context.Canceled {
+				t.Errorf("second Run() = %v, want %v", err, context.Canceled)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("second Run() blocked after context cancellation")
+		}
+	}()
+
+	timeout := time.After(10 * time.Second)
+	waitFor := func(what string, pred func(ipv4 *string) bool) {
+		t.Helper()
+		for {
+			select {
+			case devices, ok := <-updates:
+				if !ok {
+					t.Fatalf("notifications channel closed while waiting for %s", what)
+				}
+				if dev := findDevice(devices, ifName); dev != nil && pred(dev.Attributes[apis.AttrIPv4].StringValue) {
+					return
+				}
+			case err := <-runErr2:
+				t.Fatalf("second Run() exited early while waiting for %s: %v", what, err)
+			case <-timeout:
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+
+	waitFor("the initial scan after restart", func(ipv4 *string) bool { return ipv4 == nil })
+
+	addr, err := netlink.ParseAddr("192.0.2.20/24")
+	if err != nil {
+		t.Fatalf("failed to parse address: %v", err)
+	}
+	if err := netlink.AddrAdd(link, addr); err != nil {
+		t.Fatalf("failed to add address to %s: %v", ifName, err)
+	}
+	waitFor("the address update after restart", func(ipv4 *string) bool {
+		return ipv4 != nil && *ipv4 == "192.0.2.20/24"
+	})
 }

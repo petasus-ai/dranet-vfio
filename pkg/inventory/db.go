@@ -35,6 +35,7 @@ import (
 	"github.com/jaypipes/ghw"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/time/rate"
+	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -71,12 +72,17 @@ var (
 type DB struct {
 	instance cloudprovider.CloudInstance
 	profProv cloudprovider.ProfileProvider
+
+	mu sync.RWMutex
 	// TODO: it is not common but may happen in edge cases that the default
 	// gateway changes revisit once we have more evidence this can be a
 	// potential problem or break some use cases.
 	gwInterfaces sets.Set[string]
-
-	mu sync.RWMutex
+	// ipFamilies is the set of IP families used by the cluster on this node,
+	// derived from the node addresses. Only the default-gateway uplinks of
+	// these families are excluded from the inventory. Empty means unknown,
+	// in which case the uplinks of both families are excluded.
+	ipFamilies sets.Set[v1.IPFamily]
 	// deviceStore is an in-memory cache of the available devices on the node.
 	// It is keyed by the normalized PCI address of the device. The value is a
 	// hostDevice that contains the device's attributes and node-local facts.
@@ -113,6 +119,9 @@ type DB struct {
 // this package.
 type hostDevice struct {
 	resourceapi.Device
+	// parentPCIAddress identifies the underlying NIC for macvlan/ipvlan
+	// topology enrichment without publishing a PCI identity on the child.
+	parentPCIAddress string
 	// pciClass is the PCI base class, pciBaseClassNetwork for a network
 	// controller. Empty when the device is not a PCI device or ghw did not
 	// report it.
@@ -190,32 +199,100 @@ func New(opts ...Option) *DB {
 	return db
 }
 
-func (db *DB) Run(ctx context.Context) error {
-	defer close(db.notifications)
+// SetIPFamilies restricts the default-gateway uplink exclusion to the given IP
+// families (typically the families of the node IPs), recomputes the excluded
+// uplink interfaces, and queues an inventory rescan if the inventory has
+// already initialized its excluded uplink set.
+func (db *DB) SetIPFamilies(families sets.Set[v1.IPFamily]) {
+	db.mu.Lock()
+	if db.ipFamilies.Equal(families) && db.gwInterfaces != nil {
+		db.mu.Unlock()
+		return
+	}
+	wasInitialized := db.gwInterfaces != nil
+	db.ipFamilies = families.Clone()
+	db.gwInterfaces = getExcludedUplinkInterfaces(db.ipFamilies)
+	klog.V(2).Infof("Excluded uplink interfaces and children for IP families %v: %v", sets.List(db.ipFamilies), db.gwInterfaces.UnsortedList())
+	db.mu.Unlock()
 
+	if wasInitialized {
+		db.RequestRescan()
+	}
+}
+
+func (db *DB) getGwInterfaces() sets.Set[string] {
+	db.mu.RLock()
+	gw := db.gwInterfaces
+	db.mu.RUnlock()
+	if gw != nil {
+		return gw
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.gwInterfaces == nil {
+		db.gwInterfaces = getExcludedUplinkInterfaces(db.ipFamilies)
+		klog.V(2).Infof("Excluded uplink interfaces and children for IP families %v: %v", sets.List(db.ipFamilies), db.gwInterfaces.UnsortedList())
+	}
+	return db.gwInterfaces
+}
+
+// Run discovers devices and publishes updates to the notifications channel
+// until ctx is canceled. It does not close the notifications channel, so a
+// caller can retry Run on the same DB without panicking on a closed channel
+// or terminating consumers.
+func (db *DB) Run(ctx context.Context) error {
 	// Resources are published periodically or if there is a netlink notification
-	// indicating a new interfaces was added or changed
-	nlChannel := make(chan netlink.LinkUpdate)
+	// indicating a new interface was added or changed. Buffer both channels so a
+	// burst of link or address events is drained below and triggers a single scan.
+	const netlinkSubscribeBufSize = 64
+	nlChannel := make(chan netlink.LinkUpdate, netlinkSubscribeBufSize)
 	doneCh := make(chan struct{})
 	defer close(doneCh)
 	if err := netlink.LinkSubscribe(nlChannel, doneCh); err != nil {
 		klog.Error(err, "error subscribing to netlink interfaces, only syncing periodically", "interval", db.maxPollInterval.String())
 	}
+	// Address changes do not produce link notifications, so without this
+	// subscription an address added to or removed from an interface that is
+	// already up is only reflected in the ipv4 and ipv6 attributes on the
+	// next periodic poll.
+	addrChannel := make(chan netlink.AddrUpdate, netlinkSubscribeBufSize)
+	if err := netlink.AddrSubscribeWithOptions(addrChannel, doneCh, netlink.AddrSubscribeOptions{
+		ErrorCallback: func(err error) {
+			select {
+			case <-doneCh:
+				// Closing the socket on return makes the pending receive fail.
+				return
+			default:
+			}
+			klog.ErrorS(err, "netlink address subscription error")
+		},
+	}); err != nil {
+		klog.ErrorS(err, "error subscribing to netlink addresses, address changes are only synced periodically", "interval", db.maxPollInterval.String())
+		addrChannel = nil
+	}
 
-	db.gwInterfaces = getExcludedUplinkInterfaces()
-	klog.V(2).Infof("Excluded uplink interfaces and children: %v", db.gwInterfaces.UnsortedList())
+	_ = db.getGwInterfaces()
 
+	rescanRequested := false
 	for {
-		err := db.rateLimiter.Wait(ctx)
-		if err != nil {
+		if err := db.rateLimiter.Wait(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			klog.Error(err, "unexpected rate limited error trying to get system interfaces")
 		}
 
 		filteredDevices := db.scan()
-		if len(filteredDevices) > 0 || db.hasDevices {
-			db.hasDevices = len(filteredDevices) > 0
-			db.notifications <- filteredDevices
+		if len(filteredDevices) > 0 || db.hasDevices || rescanRequested {
+			select {
+			case db.notifications <- filteredDevices:
+				db.hasDevices = len(filteredDevices) > 0
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
+		rescanRequested = false
 
 		select {
 		// trigger a reconcile
@@ -224,8 +301,22 @@ func (db *DB) Run(ctx context.Context) error {
 			for len(nlChannel) > 0 {
 				<-nlChannel
 			}
+		case _, ok := <-addrChannel:
+			if !ok {
+				// The subscription stopped after a receive error. Stop
+				// selecting on the closed channel so it does not trigger a
+				// scan on every iteration.
+				klog.Errorf("netlink address subscription closed, address changes are only synced periodically every %s", db.maxPollInterval)
+				addrChannel = nil
+				break
+			}
+			// drain the channel so we only sync once
+			for len(addrChannel) > 0 {
+				<-addrChannel
+			}
 		case <-db.rescanCh:
 			klog.V(3).Infof("Triggering inventory rescan due to manual request")
+			rescanRequested = true
 		case <-time.After(db.maxPollInterval):
 		case <-ctx.Done():
 			return ctx.Err()
@@ -257,10 +348,11 @@ func (db *DB) scan() []resourceapi.Device {
 	devices = db.addCloudAttributes(devices)
 
 	// Remove default interface.
+	gwInterfaces := db.getGwInterfaces()
 	filteredDevices := []hostDevice{}
 	for _, device := range devices {
 		ifName := device.Attributes[apis.AttrInterfaceName].StringValue
-		if ifName != nil && db.gwInterfaces.Has(string(*ifName)) {
+		if ifName != nil && gwInterfaces.Has(string(*ifName)) {
 			klog.V(4).Infof("Ignoring interface %s from discovery since it is an uplink interface or a child of one", *ifName)
 			continue
 		}
@@ -337,6 +429,11 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 		pciDeviceMap[pciDevices[i].Name] = &pciDevices[i]
 	}
 
+	linksByIndex := make(map[int]netlink.Link, len(links))
+	for _, link := range links {
+		linksByIndex[link.Attrs().Index] = link
+	}
+
 	otherDevices := []hostDevice{}
 
 	for _, link := range links {
@@ -392,7 +489,10 @@ func (db *DB) discoverNetworkInterfaces(pciDevices []hostDevice) []hostDevice {
 				Attributes: make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute),
 			}
 			addLinkAttributes(newDevice, link)
-			otherDevices = append(otherDevices, hostDevice{Device: *newDevice})
+			otherDevices = append(otherDevices, hostDevice{
+				Device:           *newDevice,
+				parentPCIAddress: resolveParentPCIAddress(link, linksByIndex, pciAddressForNetInterface),
+			})
 		}
 	}
 
@@ -868,15 +968,21 @@ func (db *DB) addPCIAttributes(devices []hostDevice, pciInfo *ghw.PCIInfo) []hos
 	}
 
 	for i := range devices {
-		pciAddrAttr, ok := devices[i].Attributes[apis.AttrPCIAddress]
-		if !ok || pciAddrAttr.StringValue == nil {
+		var pciAddr string
+		isDirectPCI := false
+		if pciAddrAttr, ok := devices[i].Attributes[apis.AttrPCIAddress]; ok && pciAddrAttr.StringValue != nil {
+			pciAddr = *pciAddrAttr.StringValue
+			isDirectPCI = true
+		} else if devices[i].parentPCIAddress != "" {
+			pciAddr = devices[i].parentPCIAddress
+		} else {
 			continue
 		}
-		normalizedAddr := names.NormalizePCIAddress(*pciAddrAttr.StringValue)
+		normalizedAddr := names.NormalizePCIAddress(pciAddr)
 
 		if _, hasAttr := devices[i].Attributes[deviceattribute.StandardDeviceAttributeNUMANode]; !hasAttr {
 			numaAttr, err := deviceattribute.GetNUMANodeAttributeByPCIBusID(
-				*pciAddrAttr.StringValue,
+				pciAddr,
 				db.numaAttributeForm,
 				db.deviceAttributeMachineModifiers...,
 			)
@@ -888,7 +994,7 @@ func (db *DB) addPCIAttributes(devices []hostDevice, pciInfo *ghw.PCIInfo) []hos
 		}
 
 		if _, hasAttr := devices[i].Attributes[deviceattribute.StandardDeviceAttributePCIeRoot]; !hasAttr {
-			pcieRootAttr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(*pciAddrAttr.StringValue)
+			pcieRootAttr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(pciAddr, db.deviceAttributeMachineModifiers...)
 			if err != nil {
 				klog.Errorf("Could not get PCIe root for PCI device %s: %v", normalizedAddr, err)
 			} else {
@@ -900,7 +1006,7 @@ func (db *DB) addPCIAttributes(devices []hostDevice, pciInfo *ghw.PCIInfo) []hos
 		if !inGhw {
 			continue
 		}
-		if pciDev.Class != nil {
+		if isDirectPCI && pciDev.Class != nil {
 			devices[i].pciClass = pciDev.Class.ID
 		}
 

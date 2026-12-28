@@ -29,7 +29,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"sync/atomic"
+	"slices"
 	"syscall"
 	"time"
 
@@ -61,8 +61,6 @@ var (
 
 	kubeletRootDir string
 
-	ready atomic.Bool
-
 	// revision is the source commit, set at build time with -ldflags -X.
 	revision = "unknown"
 )
@@ -93,23 +91,6 @@ func main() {
 	flag.VisitAll(func(f *flag.Flag) {
 		klog.Infof("FLAG: --%s=%q", f.Name, f.Value)
 	})
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if !ready.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		} else {
-			w.WriteHeader(http.StatusOK)
-		}
-	})
-	mux.Handle("/metrics", promhttp.Handler())
-	// Bind before the driver starts, so a port still held by the previous pod
-	// stops this process before it accepts any claim; kubelet restarts it.
-	if _, err := startMetricsServer(bindAddress, mux, func(err error) {
-		klog.Fatalf("metrics/healthz server on %s stopped: %v", bindAddress, err)
-	}); err != nil {
-		klog.Fatalf("Failed to start the metrics/healthz server: %v", err)
-	}
 
 	var config *rest.Config
 	var err error
@@ -152,15 +133,26 @@ func main() {
 	defer store.Close()
 
 	db := vfio.New(nodeName, vfio.WithRescanInterval(rescanInterval), vfio.WithIbGuidFile(ibGuidFile))
-	vfioDriver, err := driver.Start(ctx, driverName, clientset, nodeName, store,
+	vfioDriver := driver.New(driverName, clientset, nodeName, store,
 		driver.WithKubeletRootDir(kubeletRootDir), driver.WithVFLockDir(vfLockDir),
 		driver.WithCDIDir(cdiDir), driver.WithInventory(db))
-	if err != nil {
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", healthz(map[string]func() error{"dra": vfioDriver.CheckDRA, "nri": vfioDriver.CheckNRI}))
+	mux.Handle("/metrics", promhttp.Handler())
+	// Bind before the driver starts, so a port still held by the previous pod
+	// stops this process before it accepts any claim; kubelet restarts it.
+	if _, err := startMetricsServer(bindAddress, mux, func(err error) {
+		klog.Fatalf("metrics/healthz server on %s stopped: %v", bindAddress, err)
+	}); err != nil {
+		klog.Fatalf("Failed to start the metrics/healthz server: %v", err)
+	}
+
+	if err := vfioDriver.Start(ctx); err != nil {
 		klog.Fatalf("driver failed to start: %v", err)
 	}
 	defer vfioDriver.Stop(cancel)
 
-	ready.Store(true)
 	klog.Info("driver started")
 
 	select {
@@ -168,6 +160,24 @@ func main() {
 		klog.Infof("Received shutdown signal: %q. Initiating graceful shutdown...", sig)
 	case <-ctx.Done():
 		klog.Info("Context cancelled. Initiating graceful shutdown...")
+	}
+}
+
+// healthz fails with the reasons of the checks that do. As upstream's,
+// ?exclude=<name> leaves a check out: a liveness probe that excludes them all
+// asks only whether the process answers.
+func healthz(checks map[string]func() error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		excluded := r.URL.Query()["exclude"]
+		var errs []error
+		for name, check := range checks {
+			if !slices.Contains(excluded, name) {
+				errs = append(errs, check())
+			}
+		}
+		if err := errors.Join(errs...); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		}
 	}
 }
 

@@ -128,8 +128,8 @@ Driver name: `vfio.petasus.io`.
   `dranet_vfio_pf_*` (rtnetlink read status, ethtool link state, speed,
   supported/advertised maximum, and `dranet_vfio_pf_link_info{duplex,autoneg,eswitch_mode,driver}`)
   and, per VF, its PF's VF counters (`dranet_vfio_vf_{rx,tx}_{bytes,packets}_total`,
-  `dranet_vfio_vf_rx_{multicast,broadcast}_total`, drops in eswitch legacy
-  mode only), `dranet_vfio_vf_max_tx_rate_mbps` and
+  `dranet_vfio_vf_rx_{multicast,broadcast}_total`, drops of `mlx5_core` in
+  eswitch legacy mode only), `dranet_vfio_vf_max_tx_rate_mbps` and
   `dranet_vfio_vf_stats_info{counters,drops}`. VF series carry the claim
   prepared on the VF (`claim_uid`, `claim_namespace`, `claim_name`) and
   `since`, the unix second its counters count from: a successful prepare,
@@ -171,7 +171,8 @@ tags (`git config remote.upstream.tagOpt --no-tags`).
 
 To sync: `git fetch --no-tags upstream main`, then
 `git rebase --onto upstream/main <previous upstream base> main`; conflicts
-can only come from the hook lines.
+can only come from the hook lines, `go.mod` and the checkpoint's golden
+data in `pod_device_config_bolt_version_test.go`.
 
 The upstream dranet documentation below describes the inherited machinery.
 
@@ -265,16 +266,10 @@ Allocation](https://cloud.google.com/kubernetes-engine/docs/how-to/set-up-dra)
 
 ### Installation
 
-Install the latest stable version of DRANET using the provided manifest:
+Install the DRANET v1.5.0 release using the published Helm chart:
 
 ```sh
-kubectl apply -f https://raw.githubusercontent.com/kubernetes-sigs/dranet/refs/heads/main/install.yaml
-```
-
-or using the Helm chart:
-
-```sh
-helm install -n kube-system dranet oci://registry.k8s.io/networking/charts/dranet --version v1.4.0
+helm install -n kube-system dranet oci://registry.k8s.io/networking/charts/dranet --version v1.5.0
 ```
 
 For available configuration options, see the [chart README](deployments/helm/dranet/README.md).
